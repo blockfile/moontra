@@ -3,13 +3,15 @@
 // (copied from montra-launcher): every contract the bot reads is faked through eth_call, and
 // each send that lands gets the logs the real contract would emit, so the legs read their
 // amounts from receipts exactly as they do on chain. Nothing reaches the network.
-const { Interface, Wallet, ZeroAddress, decodeBytes32String, getAddress, toQuantity } = require('ethers');
+const { AbiCoder, Interface, Wallet, ZeroAddress, decodeBytes32String, getAddress, toQuantity } = require('ethers');
 const { ALL_ERRORS, HOOK, LENS, QUOTE_REGISTRY, REGISTRY, ROUTER, TOKEN } = require('../../src/montra/abi');
+const { PERMIT2, QUOTER, UNIVERSAL_ROUTER } = require('../../src/montra/universal');
 const { RpcError } = require('../../src/rpc/client');
 const { createChainContext } = require('../../src/chain/context');
 const { fakeChain } = require('./fakeChain');
 const { fakeClock } = require('./clock');
 
+const coder = AbiCoder.defaultAbiCoder();
 const TRANSFER = new Interface(['event Transfer(address indexed from, address indexed to, uint256 value)']);
 const TEST_KEY = '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d';
 
@@ -82,6 +84,7 @@ function montraWorld(opts = {}) {
     enabledQuotes: new Set([A.montra, A.kntq]),
     balances: new Map(), // k(token, owner) -> bigint
     allowances: new Map(), // k(token, owner, spender) -> bigint
+    permit2: new Map(), // k(owner, token, spender) -> { amount, expiration }
     buyOut: opts.buyOut || ((amountIn) => amountIn * 3n),
     routeOut: opts.routeOut || ((amountIn) => amountIn / 4000n),
     toToken: 0n, // MONTRA sent to the Moontra token since its last distribute()
@@ -130,6 +133,10 @@ function montraWorld(opts = {}) {
     } },
     [A.quoteRegistry]: { iface: QUOTE_REGISTRY, fns: { get: ([a]) => [[s.enabledQuotes.has(getAddress(a)), true, 18, 200, 'Q']] } },
     [A.router]: { iface: ROUTER, fns: { quoteExactIn: ([, , amountIn]) => [s.buyOut(BigInt(amountIn))] } },
+    [A.quoter]: { iface: QUOTER, fns: { quoteExactInput: ([params]) => [s.routeOut(BigInt(params.exactAmount)), 100000n] } },
+    [A.permit2]: { iface: PERMIT2, fns: {
+      allowance: ([u, t, sp]) => { const v = s.permit2.get(k(u, t, sp)) || { amount: 0n, expiration: 0n }; return [v.amount, v.expiration, 0n]; },
+    } },
     ...(opts.contracts || {}),
   };
 
@@ -172,6 +179,19 @@ function montraWorld(opts = {}) {
       if (out < BigInt(sw.minAmountOut)) throw revert('TooLittleReceived', [out, BigInt(sw.minAmountOut)]);
       move(A.montra, from, A.poolManager, sw.amountIn);
       return [log(A.moontra, TRANSFER, 'Transfer', [A.poolManager, sw.recipient, out])];
+    }
+    if (to === A.permit2) {
+      const p = PERMIT2.parseTransaction({ data });
+      s.permit2.set(k(from, p.args[0], p.args[1]), { amount: BigInt(p.args[2]), expiration: BigInt(p.args[3]) });
+      return [];
+    }
+    if (to === A.universalRouter) {
+      const p = UNIVERSAL_ROUTER.parseTransaction({ data });
+      const [, params] = coder.decode(['bytes', 'bytes[]'], p.args[1][0]);
+      const [currencyIn, amountIn] = coder.decode(['address', 'uint256'], params[1]);
+      move(currencyIn, from, A.poolManager, amountIn); // SETTLE_ALL pulls the input; the HYPE out is native and logs nothing
+      s.hype += s.routeOut(BigInt(amountIn));
+      return [];
     }
     return [];
   }
