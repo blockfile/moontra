@@ -113,3 +113,124 @@ test('a suffix keeps a retry\'s sends apart from the first attempt\'s', async ()
   assert.equal(world.sent.length, 4);
   assert.ok(await repo.findSend({ cycleId: 7, leg: 'reward', step: 'transfer#2' }));
 });
+
+// ---- fix round 1: resume rules and the never-sign-twice binding rule ----
+const { overlayRpc } = require('../../test/helpers/fakeRpc');
+const { RpcError } = require('../rpc/client');
+const { ALL_ERRORS } = require('../montra/abi');
+const { claimedAmount } = require('./claim');
+const { LegError } = require('./steps');
+
+const distributeStep = (ctx, cycleId, extra = {}) => runStep(ctx, { cycleId, leg: 'reward', step: 'distribute', kind: 'trade', cap: 300000n, build: async () => ({ to: A.moontra, data: TOKEN.encodeFunctionData('distribute'), value: 0n }), ...extra });
+async function signedRaw(nonce = 0) {
+  const raw = await wallet.signTransaction({ type: 2, chainId: 99901, nonce, to: A.moontra, data: TOKEN.encodeFunctionData('distribute'), value: 0n, gasLimit: 300000n, maxPriorityFeePerGas: 0n, maxFeePerGas: 10n ** 9n });
+  return { raw, hash: Transaction.from(raw).hash };
+}
+const row = (repo, cycleId) => repo.findSend({ cycleId, leg: 'reward', step: 'distribute' });
+
+test('a failure after broadcast (recordSend throws on sent) leaves the row signed and the error maybeSent', async () => {
+  const { ctx, repo } = await setup();
+  const inner = repo.recordSend;
+  repo.recordSend = async (r) => { if (r.status === 'sent') throw new Error('mongo down'); return inner(r); };
+  await assert.rejects(distributeStep(ctx, 10), (e) => e.maybeSent === true && /mongo down/.test(e.message));
+  assert.equal((await row(repo, 10)).status, 'signed');
+});
+
+test('runStep: a prior reverted send throws LegError and sends nothing', async () => {
+  const { world, ctx, repo } = await setup();
+  await repo.recordSend({ cycleId: 11, leg: 'reward', step: 'distribute', status: 'reverted', hash: '0x' + '11'.repeat(32), dryRun: false });
+  await assert.rejects(distributeStep(ctx, 11), (e) => e instanceof LegError && /reverted/.test(e.message));
+  assert.equal(world.attempts.length, 0);
+});
+
+test('runStep: a prior sent row with raw is re-sent with the identical bytes', async () => {
+  const { world, ctx, repo } = await setup();
+  const { raw, hash } = await signedRaw();
+  await repo.recordSend({ cycleId: 12, leg: 'reward', step: 'distribute', status: 'sent', raw, hash, nonce: 0, dryRun: false });
+  const r = await distributeStep(ctx, 12, { build: async () => { throw new Error('must not build'); } });
+  assert.equal(r.hash, hash);
+  assert.equal(r.resumed, true);
+  assert.equal(world.attempts[0].raw, raw);
+});
+
+test('runStep: a prior refused row is built and sent fresh', async () => {
+  const { world, ctx, repo } = await setup();
+  await repo.recordSend({ cycleId: 13, leg: 'reward', step: 'distribute', status: 'refused', hash: null, dryRun: false, error: 'no' });
+  const r = await distributeStep(ctx, 13);
+  assert.equal(r.resumed, false);
+  assert.equal(world.sent.length, 1);
+  assert.equal((await row(repo, 13)).status, 'mined');
+});
+
+test('runStep: a prior dry-run row does not stop a live send', async () => {
+  const { world, ctx, repo } = await setup();
+  await repo.recordSend({ cycleId: 14, leg: 'reward', step: 'distribute', status: 'signed', hash: '0x' + '22'.repeat(32), nonce: 0, dryRun: true });
+  await distributeStep(ctx, 14);
+  assert.equal(world.sent.length, 1);
+});
+
+test('runStep: a live row that cannot be resumed is not rebuilt; the error is maybeSent', async () => {
+  const { world, ctx, repo } = await setup();
+  await repo.recordSend({ cycleId: 15, leg: 'reward', step: 'distribute', status: 'sent', hash: '0x' + '33'.repeat(32), nonce: 0, dryRun: false }); // no raw
+  await assert.rejects(distributeStep(ctx, 15), (e) => e instanceof LegError && e.maybeSent === true && /cannot tell/.test(e.message));
+  assert.equal(world.attempts.length, 0);
+});
+
+test('runStep: a resume that fails after the bytes are out is marked maybeSent', async () => {
+  const { ctx, repo } = await setup();
+  const { raw, hash } = await signedRaw();
+  await repo.recordSend({ cycleId: 16, leg: 'reward', step: 'distribute', status: 'sent', raw, hash, nonce: 0, dryRun: false });
+  ctx.sender = { resend: async () => { throw new Error('link down'); } };
+  await assert.rejects(distributeStep(ctx, 16), (e) => e.maybeSent === true && /link down/.test(e.message));
+});
+
+test('runStep: a mined row whose receipt cannot be re-read is marked maybeSent', async () => {
+  const { ctx, repo } = await setup();
+  await repo.recordSend({ cycleId: 17, leg: 'reward', step: 'distribute', status: 'mined', hash: '0x' + '44'.repeat(32), dryRun: false });
+  await assert.rejects(distributeStep(ctx, 17), (e) => e.maybeSent === true && /no receipt/.test(e.message));
+});
+
+test('a dry run never touches a live row', async () => {
+  const { world, ctx, repo } = await setup({}, { dryRun: true });
+  await repo.recordSend({ cycleId: 18, leg: 'reward', step: 'distribute', status: 'sent', raw: '0x01', hash: '0x' + '55'.repeat(32), nonce: 3, dryRun: false });
+  const before = { ...(await row(repo, 18)) };
+  await assert.rejects(distributeStep(ctx, 18), (e) => e.maybeSent === true && /a dry run must not touch it/.test(e.message));
+  assert.deepEqual(await row(repo, 18), before);
+  assert.equal(world.attempts.length, 0);
+});
+
+test('a dry run signs with the cap as its gas limit', async () => {
+  const { ctx } = await setup({}, { dryRun: true });
+  const real = ctx.sender.send;
+  let signed;
+  ctx.sender = { ...ctx.sender, send: async (a) => (signed = await real(a)) };
+  const r = await distributeStep(ctx, 19, { cap: 123456n });
+  assert.equal(r.dryRun, true);
+  assert.equal(Transaction.from(signed.raw).gasLimit, 123456n);
+});
+
+test('an estimate that reverts with a decodable error is a LegError naming it, with no ledger row', async () => {
+  const world = montraWorld({ wallet: wallet.address });
+  const data = ALL_ERRORS.encodeErrorResult('NotRecipient');
+  const rpc = overlayRpc(world.rpc, { eth_estimateGas: async () => { throw new RpcError({ code: 3, message: 'execution reverted', data }); } });
+  const repo = memorySends();
+  const ctx = testContext({ world: { ...world, rpc }, wallet, repo, config: testConfig() });
+  await assert.rejects(distributeStep(ctx, 20), (e) => e instanceof LegError && /NotRecipient/.test(e.message) && !e.maybeSent);
+  assert.equal(repo.rows.size, 0);
+  assert.equal(world.attempts.length, 0);
+});
+
+test('an estimate that fails without a revert says it could not estimate', async () => {
+  const world = montraWorld({ wallet: wallet.address });
+  const rpc = overlayRpc(world.rpc, { eth_estimateGas: async () => { throw new Error('timeout'); } });
+  const ctx = testContext({ world: { ...world, rpc }, wallet, repo: memorySends(), config: testConfig() });
+  await assert.rejects(distributeStep(ctx, 21), (e) => e instanceof LegError && /could not estimate gas/.test(e.message));
+});
+
+test('claimedAmount ignores a log for another pool or another wallet', () => {
+  const mk = (poolId, to, amount) => { const ev = HOOK.encodeEventLog('CreatorFeesClaimed', [poolId, to, amount]); return { address: A.hook, topics: ev.topics, data: ev.data }; };
+  const mine = '0x' + 'aa'.repeat(32);
+  const receipt = { logs: [mk('0x' + 'bb'.repeat(32), wallet.address, 5n), mk(mine, A.dead, 7n), mk(mine, wallet.address, 11n)] };
+  assert.equal(claimedAmount(receipt, { hook: A.hook, poolId: mine, to: wallet.address }), 11n);
+  assert.throws(() => claimedAmount({ logs: [mk(mine, A.dead, 7n)] }, { hook: A.hook, poolId: mine, to: wallet.address }), LegError);
+});

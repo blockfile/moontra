@@ -1,6 +1,7 @@
 'use strict';
 const { getAddress, toQuantity } = require('ethers');
 const { decodeRevert } = require('../montra/errors');
+const { SendError } = require('../send/sender');
 
 class LegError extends Error {
   constructor(message) { super(message); this.name = 'LegError'; }
@@ -23,7 +24,8 @@ async function gasLimitFor(ctx, tx, cap) {
     return (est * 13n) / 10n;
   } catch (err) {
     const revert = decodeRevert(err && err.data);
-    throw new LegError(`the node says this send would fail${revert ? `: ${revert.name}` : `: ${err.message}`}`);
+    if (revert) throw new LegError(`the node says this send would fail: ${revert.name}`);
+    throw new LegError(`could not estimate gas for this send: ${err && err.message}`);
   }
 }
 
@@ -40,17 +42,35 @@ function findLogs(receipt, { address, iface, event }) {
     .map((l) => iface.parseLog({ topics: l.topics, data: l.data }));
 }
 
+// Whatever leaves runStep after a send may have gone out must leave the cycle unfinished.
+function unfinished(err) {
+  const e = err instanceof Error ? err : new Error(String(err));
+  e.maybeSent = true;
+  return e;
+}
+
 async function runStep(ctx, { cycleId, leg, step, kind = 'trade', cap, build }) {
   const key = { cycleId, leg, step };
   const persist = (p) => ctx.repo.recordSend({ ...key, status: p.status, raw: p.raw, hash: p.hash, nonce: p.nonce, dryRun: Boolean(p.dryRun), from: ctx.wallet.address });
   const prior = await ctx.repo.findSend(key);
-  if (prior && !prior.dry_run && !ctx.dryRun) {
-    if (prior.status === 'mined') return { hash: prior.hash, receipt: await receiptOf(ctx, prior.hash), dryRun: false, resumed: true };
+  const live = prior && !prior.dry_run;
+  if (ctx.dryRun) {
+    // A dry run must never write over a live row: it would hide a real send.
+    if (live && prior.status !== 'refused') throw unfinished(new Error(`a live send exists for ${leg}/${step}; a dry run must not touch it`));
+  } else if (live) {
+    if (prior.status === 'mined') {
+      try {
+        return { hash: prior.hash, receipt: await receiptOf(ctx, prior.hash), dryRun: false, resumed: true };
+      } catch (err) { throw unfinished(err); }
+    }
     if (prior.status === 'reverted') throw new LegError(`${leg}/${step} was mined but reverted (${prior.hash})`);
     if ((prior.status === 'signed' || prior.status === 'sent') && prior.raw) {
-      const r = await ctx.sender.resend({ address: ctx.wallet.address, raw: prior.raw, hash: prior.hash, nonce: prior.nonce, kind, persist });
-      return { hash: r.hash, receipt: r.receipt || null, dryRun: false, resumed: true };
+      try {
+        const r = await ctx.sender.resend({ address: ctx.wallet.address, raw: prior.raw, hash: prior.hash, nonce: prior.nonce, kind, persist });
+        return { hash: r.hash, receipt: r.receipt || null, dryRun: false, resumed: true };
+      } catch (err) { throw unfinished(err); }
     }
+    if (prior.status !== 'refused') throw unfinished(new LegError(`cannot tell whether ${leg}/${step} went out (status ${prior.status})`));
   }
   const body = await build();
   if (!body) return null;
@@ -59,8 +79,11 @@ async function runStep(ctx, { cycleId, leg, step, kind = 'trade', cap, build }) 
     const r = await ctx.sender.send({ wallet: ctx.wallet, tx: { ...body, gasLimit }, kind, persist });
     return { hash: r.hash, receipt: r.receipt || null, dryRun: Boolean(r.dryRun), resumed: false };
   } catch (err) {
-    if (!err.maybeSent) await ctx.repo.recordSend({ ...key, status: 'refused', hash: err.hash || null, dryRun: ctx.dryRun, error: err.message, from: ctx.wallet.address });
-    throw err;
+    if (err instanceof SendError && !err.maybeSent) {
+      await ctx.repo.recordSend({ ...key, status: 'refused', hash: err.hash || null, dryRun: ctx.dryRun, error: err.message, from: ctx.wallet.address });
+      throw err;
+    }
+    throw unfinished(err);
   }
 }
 
