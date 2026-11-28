@@ -1736,7 +1736,8 @@ module.exports = { sellForGas };
       unless Mongo itself fails.
     - `checkRecipient()` → `{ ok, expected, actual, at }`, kept as `lastFeeCheck()`.
     - `resumeUnfinished()` → the resumed cycles; a dry-run cycle left `running` is finished
-      `failed` with `a dry-run cycle interrupted by a restart; nothing was sent`.
+      `failed` with `a dry-run cycle interrupted by a restart; nothing was sent`. In a dry-run
+      process a live cycle left `running` is left alone (warned about), never resumed.
     - `retryLeg(id, leg)` (`leg` ∈ `reward | burn | gas | dev`) → `{ leg, status, cycle }`.
   - Step names, in order: `claim`, `reward`, `buyback`, `gas`, `dev` (plus `error` on failure).
     Step `detail` fields (load-bearing for Tasks 8-11):
@@ -1918,6 +1919,15 @@ test('an interrupted dry-run cycle is abandoned on resume, not re-run', async ()
   const c = await repo.getCycleWithSteps(id);
   assert.equal(c.status, 'failed');
   assert.match(c.error, /dry-run cycle interrupted/);
+});
+
+test('a dry-run process leaves a live unfinished cycle alone', async () => {
+  const { cycle } = setup({ cfg: { dryRun: true } });
+  const id = await repo.createCycle({ dryRun: false });
+  await cycle.resumeUnfinished();
+  const c = await repo.getCycleWithSteps(id);
+  assert.equal(c.status, 'running');
+  await repo.finishCycle(id, { status: 'failed', error: 'test cleanup' }); // keep later tests' unfinished list clean
 });
 
 test('retryLeg re-runs a failed burn with its recorded share and updates the totals', async () => {
@@ -2180,6 +2190,12 @@ function createCycle({ config, repo, chain, log = (m) => console.log(`[moontra-b
     for (const c of await repo.getUnfinishedCycles()) {
       if (c.dry_run) {
         await repo.finishCycle(c.id, { status: 'failed', error: 'a dry-run cycle interrupted by a restart; nothing was sent' });
+        continue;
+      }
+      // A live cycle is resumed only by a live process: a dry run must never touch live sends
+      // (it would hide them from the next live run). It stays unfinished, so new cycles wait.
+      if (chain.dryRun) {
+        warn(`cycle ${c.id} is a LIVE cycle left unfinished; a dry-run process leaves it alone — restart with DRY_RUN=false to settle it`);
         continue;
       }
       out.push(await run({ resumeId: c.id }));
