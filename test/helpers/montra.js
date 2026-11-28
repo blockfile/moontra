@@ -238,7 +238,7 @@ function memorySends() {
     async recordSend(r) {
       const prev = rows.get(key(r)) || {};
       rows.set(key(r), { ...prev, cycle_id: r.cycleId, leg: r.leg, step: r.step, status: r.status, hash: r.hash, nonce: r.nonce,
-        dry_run: r.dryRun ? 1 : 0, raw: r.raw ?? prev.raw, error: r.error ?? prev.error });
+        dry_run: r.dryRun ? 1 : 0, raw: r.raw ?? prev.raw, error: r.error ?? prev.error, note: r.note ?? prev.note });
     },
   };
 }

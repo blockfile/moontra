@@ -162,13 +162,17 @@ node scripts/recover.js --cycle 12 --leg reward --confirm   # re-runs that leg w
 sender or opens the database; the retry runs inside `bot.js`, and never while a cycle is running
 (the bot answers 409). Start `bot.js` first, with `DRY_RUN=false`: recovery sends real transactions
 and refuses in dry run. It refuses a leg that did not fail, and a cycle whose share the wallet no
-longer holds.
+longer holds. It also refuses while any other cycle is unfinished or any other send may still be on
+its way (`another send may still be on its way (cycle 14 buyback/swap); wait for it to settle`): a
+retry signed beside a held send could take that send's nonce.
 
 A cycle can also sit unfinished, with status `running`. That means a send may have gone out and the
 bot could not tell. It does not fail the cycle, because the money may have moved; instead the next
 start settles that send (a receipt, or the identical signed bytes re-sent, never re-signed) and
 resumes the cycle from its first leg that is not finished. The scheduler does not start a new cycle
-while one is unfinished. If a retry's send may have gone out, run the same recovery again to settle it.
+while one is unfinished. If a retry's send may have gone out, run the same recovery again to settle
+it; until then no new cycle starts either (`a recovery's send may have gone out (cycle 12
+buyback/swap#2); run the same recovery again to settle it`).
 
 ## Configuration
 

@@ -234,3 +234,78 @@ test('claimedAmount ignores a log for another pool or another wallet', () => {
   assert.equal(claimedAmount(receipt, { hook: A.hook, poolId: mine, to: wallet.address }), 11n);
   assert.throws(() => claimedAmount({ logs: [mk(mine, A.dead, 7n)] }, { hook: A.hook, poolId: mine, to: wallet.address }), LegError);
 });
+
+// ---- final fixes C1: held bytes whose nonce another transaction took can never land ----
+async function signedSelf(nonce) {
+  // Any other use of the key at that nonce: a plain HYPE send to itself.
+  return wallet.signTransaction({ type: 2, chainId: 99901, nonce, to: wallet.address, data: '0x', value: 0n, gasLimit: 21000n, maxPriorityFeePerGas: 0n, maxFeePerGas: 10n ** 9n });
+}
+const statuses = (repo) => {
+  const seen = [];
+  const inner = repo.recordSend;
+  repo.recordSend = async (r) => { seen.push(r.status); return inner(r); };
+  return seen;
+};
+
+test('runStep: held bytes whose nonce another transaction took are recorded dropped, then built fresh at a new nonce', async () => {
+  const { world, ctx, repo } = await setup();
+  const { raw, hash } = await signedRaw(0);
+  await repo.recordSend({ cycleId: 30, leg: 'reward', step: 'distribute', status: 'signed', raw, hash, nonce: 0, dryRun: false });
+  await world.rpc.call('eth_sendRawTransaction', [await signedSelf(0)]); // lands at nonce 0
+  const seen = statuses(repo);
+  const r = await distributeStep(ctx, 30);
+  assert.equal(seen[0], 'dropped');
+  assert.notEqual(r.hash, hash);
+  assert.equal(r.resumed, false);
+  assert.ok(!world.attempts.some((a) => a.raw === raw), 'the dead bytes are never re-sent');
+  const fresh = world.sent.find((s) => s.hash === r.hash);
+  assert.equal(fresh.tx.nonce, 1);
+  const after = await row(repo, 30);
+  assert.equal(after.status, 'mined');
+  assert.match(after.note, /dropped/);
+  assert.match(after.note, new RegExp(hash));
+});
+
+test('runStep: held bytes that landed themselves are settled from their receipt, not dropped', async () => {
+  const { world, ctx, repo } = await setup();
+  const { raw, hash } = await signedRaw(0);
+  await repo.recordSend({ cycleId: 31, leg: 'reward', step: 'distribute', status: 'sent', raw, hash, nonce: 0, dryRun: false });
+  await world.rpc.call('eth_sendRawTransaction', [raw]); // our own bytes took nonce 0
+  const r = await distributeStep(ctx, 31, { build: async () => { throw new Error('must not build'); } });
+  assert.equal(r.hash, hash);
+  assert.equal(r.resumed, true);
+  assert.equal((await row(repo, 31)).status, 'mined');
+});
+
+test('runStep: a nonce count that cannot be read leaves the step unfinished, never dropped', async () => {
+  const world = montraWorld({ wallet: wallet.address });
+  const rpc = overlayRpc(world.rpc, { eth_getTransactionCount: async (p, next) => { if (p[1] === 'latest') throw new Error('link down'); return next(); } });
+  const repo = memorySends();
+  const ctx = testContext({ world: { ...world, rpc }, wallet, repo, config: testConfig() });
+  const { raw, hash } = await signedRaw(0);
+  await repo.recordSend({ cycleId: 32, leg: 'reward', step: 'distribute', status: 'sent', raw, hash, nonce: 0, dryRun: false });
+  await assert.rejects(distributeStep(ctx, 32), (e) => e.maybeSent === true && /link down/.test(e.message));
+  assert.equal((await row(repo, 32)).status, 'sent');
+  assert.equal(world.attempts.length, 0);
+});
+
+test('runStep: a receipt that cannot be re-read after the count leaves the step unfinished, never dropped', async () => {
+  const world = montraWorld({ wallet: wallet.address });
+  const rpc = overlayRpc(world.rpc, { eth_getTransactionReceipt: async () => { throw new Error('receipt read failed'); } });
+  const repo = memorySends();
+  const ctx = testContext({ world: { ...world, rpc }, wallet, repo, config: testConfig() });
+  const { raw, hash } = await signedRaw(0);
+  await repo.recordSend({ cycleId: 33, leg: 'reward', step: 'distribute', status: 'sent', raw, hash, nonce: 0, dryRun: false });
+  await world.rpc.call('eth_sendRawTransaction', [await signedSelf(0)]);
+  await assert.rejects(distributeStep(ctx, 33), (e) => e.maybeSent === true && /receipt read failed/.test(e.message));
+  assert.equal((await row(repo, 33)).status, 'sent');
+});
+
+test('runStep: a dropped row moved nothing, so it is built and sent fresh like a refused one', async () => {
+  const { world, ctx, repo } = await setup();
+  await repo.recordSend({ cycleId: 34, leg: 'reward', step: 'distribute', status: 'dropped', hash: '0x' + '66'.repeat(32), nonce: 0, dryRun: false });
+  const r = await distributeStep(ctx, 34);
+  assert.equal(r.resumed, false);
+  assert.equal(world.sent.length, 1);
+  assert.equal((await row(repo, 34)).status, 'mined');
+});

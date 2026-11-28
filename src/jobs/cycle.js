@@ -18,7 +18,7 @@ const { payHolders } = require('../chain/reward');
 const { buyAndBurn } = require('../chain/burn');
 const { sellForGas } = require('../chain/gas');
 const { payDev } = require('../chain/devpayout');
-const { ledgerSignature } = require('../chain/steps');
+const { ledgerSignature, movedNothing } = require('../chain/steps');
 
 const toStrings = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, String(v)]));
 const toBigs = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, BigInt(v)]));
@@ -40,11 +40,12 @@ function createCycle({ config, repo, chain, log = (m) => console.log(`[moontra-b
     return feeCheck;
   }
 
-  // The send row that moved (or may have moved) money for a leg, if any. A refused or dry row moved nothing.
+  // The send row that moved (or may have moved) money for a leg, if any. A refused, dropped or dry
+  // row moved nothing.
   const MONEY_STEP = { reward: 'transfer', buyback: 'swap', gas: 'swap', dev: 'transfer' };
   async function moneyRow(id, name, suffix = '') {
     const row = await repo.findSend({ cycleId: id, leg: name, step: `${MONEY_STEP[name]}${suffix}` });
-    return row && !row.dry_run && row.status !== 'refused' ? row : null;
+    return row && !row.dry_run && !movedNothing(row) ? row : null;
   }
 
   // A leg threw something that is not "a send may have gone out". The error type is no proof of
@@ -174,8 +175,8 @@ function createCycle({ config, repo, chain, log = (m) => console.log(`[moontra-b
     return repo.getCycleWithSteps(id);
   }
 
-  // The claim has started once its step exists or its live send is on the ledger and neither
-  // refused nor reverted (those moved nothing; the fees stay claimable). A dry run's claim is only an
+  // The claim has started once its step exists or its live send is on the ledger and not refused,
+  // dropped or reverted (those moved nothing; the fees stay claimable). A dry run's claim is only an
   // eth_call, so a dry-run cycle never counts as started. Past that point the fees are out of the
   // pool and the cycle must be resumed, never abandoned.
   async function claimState(id) {
@@ -183,7 +184,7 @@ function createCycle({ config, repo, chain, log = (m) => console.log(`[moontra-b
     if (!c || c.dry_run) return { started: false, row: null, hasStep: false };
     const hasStep = c.steps.some((s) => s.name === 'claim');
     const row = await repo.findSend({ cycleId: id, leg: 'claim', step: 'claim' });
-    const live = Boolean(row && !row.dry_run && row.status !== 'refused' && row.status !== 'reverted');
+    const live = Boolean(row && !row.dry_run && !movedNothing(row) && row.status !== 'reverted');
     return { started: hasStep || live, row, hasStep };
   }
   const claimStarted = async (id) => (await claimState(id)).started;
@@ -288,6 +289,14 @@ function createCycle({ config, repo, chain, log = (m) => console.log(`[moontra-b
     const split = toBigs(c.split_raw);
     const amount = split[SHARE[name]];
     const suffix = `#${tries.length + 1}`;
+    // Nothing else may be on its way from this wallet: a retry signed beside a held send could take
+    // that send's nonce. Only this retry's own rows (same cycle, leg and suffix) may be held, so a
+    // second call settles a held retry.
+    const own = (s) => s.cycle_id === id && s.leg === name && String(s.step).endsWith(suffix);
+    const other = (await repo.getUnsettledSends()).find((s) => !own(s));
+    if (other) throw new Error(`another send may still be on its way (cycle ${other.cycle_id} ${other.leg}/${other.step}); wait for it to settle`);
+    const busy = (await repo.getUnfinishedCycles()).find((u) => u.id !== id);
+    if (busy) throw new Error(`another cycle is unfinished (cycle ${busy.id}); wait for it to settle`);
     // A retry whose send is already in the ledger is settled by the leg itself, whatever the wallet holds now.
     if (!(await moneyRow(id, name, suffix))) {
       const held = await tokenBalance(chain, config.quoteAddress);

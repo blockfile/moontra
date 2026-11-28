@@ -137,6 +137,15 @@ function finishedGauge(cycle) {
   };
 }
 
+/** Why a held send blocks new cycles: a recovery's send whose cycle is no longer running. */
+const orphanReason = (s) => `a recovery's send may have gone out (cycle ${s.cycle_id} ${s.leg}/${s.step}); run the same recovery again to settle it`;
+
+/** Why no new cycle may start now, or null: an unfinished cycle, or an orphaned recovery send. */
+async function holdReason(repo) {
+  if ((await repo.getUnfinishedCycles()).length) return 'an earlier cycle is unfinished — waiting for a send that may have gone out to settle';
+  const [orphan] = await repo.getOrphanedSends();
+  return orphan ? orphanReason(orphan) : null;
+}
 
 function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readClaimable, cronLib = cron, log = (m) => console.log(`[moontra-bot] ${m}`), warn = (m) => console.warn(`[moontra-bot] ${m}`) }) {
   const readRaw = readClaimable || ((launch) => claimableRaw(chain, launch));
@@ -154,10 +163,12 @@ function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readCl
     try { await repo.setDistributionState(patch); } catch (err) { warn(`gauge write failed: ${err.message}`); }
   }
 
-  // An unfinished cycle is settled and resumed first; a new one never starts beside it.
+  // An unfinished cycle is settled and resumed first; a new one never starts beside it, nor
+  // beside a recovery's send that may have gone out (its nonce is not ours to take).
   async function runGuarded() {
     await cycle.resumeUnfinished();
-    if ((await repo.getUnfinishedCycles()).length) return { held: true, reason: 'an earlier cycle is unfinished — waiting for a send that may have gone out to settle' };
+    const reason = await holdReason(repo);
+    if (reason) return { held: true, reason };
     const c = await cycle.run();
     state.lastResult = { id: c.id, status: c.status };
     await recordGauge(finishedGauge(c));
@@ -245,4 +256,4 @@ function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readCl
   return { start, stop, pause, resume, triggerNow, pollOnce, getState, exclusive };
 }
 
-module.exports = { createRewardScheduler, planTasks, shouldFire, gaugeThreshold, finishedGauge };
+module.exports = { createRewardScheduler, planTasks, shouldFire, gaugeThreshold, finishedGauge, holdReason, orphanReason };

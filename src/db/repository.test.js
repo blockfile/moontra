@@ -185,3 +185,31 @@ test('distribution state is stored once and read back; stats sum claim steps', a
   assert.equal((await repo.getLastCycle()).id >= id, true);
   assert.ok((await repo.getCycles(5, 0)).items.length > 0);
 });
+
+test('a dropped send keeps its note and is never unsettled', async () => {
+  const id = await repo.createCycle({ dryRun: false });
+  await repo.recordSend({ cycleId: id, leg: 'buyback', step: 'swap', status: 'signed', raw: '0x0a', hash: '0x' + '4'.repeat(64), nonce: 3, dryRun: false });
+  assert.ok((await repo.getUnsettledSends()).some((x) => x.cycle_id === id));
+  await repo.recordSend({ cycleId: id, leg: 'buyback', step: 'swap', status: 'dropped', hash: '0x' + '4'.repeat(64), nonce: 3, dryRun: false, note: 'dropped: nonce 3 was taken' });
+  const s = await repo.findSend({ cycleId: id, leg: 'buyback', step: 'swap' });
+  assert.equal(s.status, 'dropped');
+  assert.equal(s.note, 'dropped: nonce 3 was taken');
+  assert.equal(s.raw, '0x0a');
+  assert.equal((await repo.getUnsettledSends()).some((x) => x.cycle_id === id), false);
+  await repo.finishCycle(id, { status: 'failed' });
+});
+
+test('orphaned sends are unsettled sends whose cycle is no longer running (a recovery\'s held send)', async () => {
+  const running = await repo.createCycle({ dryRun: false });
+  const finished = await repo.createCycle({ dryRun: false });
+  await repo.finishCycle(finished, { status: 'complete' });
+  await repo.recordSend({ cycleId: running, leg: 'gas', step: 'swap', status: 'sent', raw: '0x0b', hash: '0x' + '5'.repeat(64), nonce: 4, dryRun: false });
+  await repo.recordSend({ cycleId: finished, leg: 'buyback', step: 'swap#2', status: 'sent', raw: '0x0c', hash: '0x' + '6'.repeat(64), nonce: 5, dryRun: false });
+  const o = await repo.getOrphanedSends();
+  assert.ok(o.some((s) => s.cycle_id === finished && s.step === 'swap#2'));
+  assert.ok(!o.some((s) => s.cycle_id === running));
+  for (const [cycleId, leg, step] of [[running, 'gas', 'swap'], [finished, 'buyback', 'swap#2']]) {
+    await repo.recordSend({ cycleId, leg, step, status: 'mined', dryRun: false });
+  }
+  await repo.finishCycle(running, { status: 'complete' });
+});

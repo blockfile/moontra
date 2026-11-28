@@ -6,7 +6,7 @@ const repo = require('./src/db/repository');
 const { createChainContext } = require('./src/chain/context');
 const { trustProblems } = require('./src/chain/launch');
 const { createCycle } = require('./src/jobs/cycle');
-const { createRewardScheduler } = require('./src/jobs/scheduler');
+const { createRewardScheduler, holdReason } = require('./src/jobs/scheduler');
 const { getQuotePrice } = require('./src/services/montra');
 const { createOperatorRouter } = require('./src/routes/operator');
 
@@ -43,6 +43,9 @@ async function main() {
     if (!fee.ok) warn(`Moontra's creator fees go to ${fee.actual}, not this wallet ${fee.expected}: every cycle will refuse`);
     const resumed = await cycle.resumeUnfinished();
     if (resumed.length) log(`resumed ${resumed.length} unfinished cycle(s): ${resumed.map((c) => `${c.id} ${c.status}`).join(', ')}`);
+    // A held send blocks every new cycle until it settles; say so at start, not only per tick.
+    const held = await holdReason(repo);
+    if (held) warn(`no new cycle will start: ${held}`);
   } else {
     warn('TOKEN_ADDRESS is blank — the bot idles until Moontra launches');
   }

@@ -163,7 +163,7 @@ async function getFailedLegs(limit = 20) {
  * (the signed bytes) is written only when given, so a later 'mined' write
  * keeps the bytes the resume path needs.
  */
-async function recordSend({ cycleId, leg, step, status, raw, hash, nonce, dryRun, from, error }) {
+async function recordSend({ cycleId, leg, step, status, raw, hash, nonce, dryRun, from, error, note }) {
   const $set = {
     status,
     hash: hash ?? null,
@@ -174,6 +174,7 @@ async function recordSend({ cycleId, leg, step, status, raw, hash, nonce, dryRun
   };
   if (raw !== undefined && raw !== null) $set.raw = raw;
   if (error !== undefined && error !== null) $set.error = error;
+  if (note !== undefined && note !== null) $set.note = note;
   await getDb()
     .collection('sends')
     .updateOne({ cycle_id: cycleId, leg, step }, { $set }, { upsert: true });
@@ -183,7 +184,10 @@ async function findSend({ cycleId, leg, step }) {
   return getDb().collection('sends').findOne({ cycle_id: cycleId, leg, step }, NO_ID);
 }
 
-/** Live sends that were signed or sent but never confirmed, oldest first. */
+/**
+ * Live sends that were signed or sent but never confirmed, oldest first. A `dropped` row (bytes
+ * whose nonce another transaction took) moved nothing and is not listed.
+ */
 async function getUnsettledSends() {
   return getDb()
     .collection('sends')
@@ -193,6 +197,15 @@ async function getUnsettledSends() {
     )
     .sort({ at: 1 })
     .toArray();
+}
+
+/**
+ * Unsettled sends whose cycle is no longer running: a recovery's send that may have gone out.
+ * Nothing resumes these by itself; the same recovery, run again, settles one.
+ */
+async function getOrphanedSends() {
+  const running = new Set((await getUnfinishedCycles()).map((c) => c.id));
+  return (await getUnsettledSends()).filter((s) => !running.has(s.cycle_id));
 }
 
 /**
@@ -371,6 +384,7 @@ module.exports = {
   recordSend,
   findSend,
   getUnsettledSends,
+  getOrphanedSends,
   addDistribution,
   getDistributionPage,
   getDistributedTotal,

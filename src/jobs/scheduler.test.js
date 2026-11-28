@@ -139,11 +139,11 @@ test('a cycle that distributed NOTHING does not move the marker', () => {
 
 // the scheduler
 
-function harness({ claimable = 10n ** 18n, price = 30, unfinished = [], over = {} } = {}) {
+function harness({ claimable = 10n ** 18n, price = 30, unfinished = [], orphans = [], over = {} } = {}) {
   const gauges = []; const runs = [];
   const config = { tokenAddress: '0x7a11000000000000000000000000000000007a11', quoteDecimals: 18, quoteSymbol: 'MONTRA',
     triggerMode: 'accumulation', claimEveryUsd: 25, claimEveryTokens: 1000, pollSchedule: '* * * * *', triggerSchedule: '0 * * * *', ...over };
-  const repo = { setDistributionState: async (p) => gauges.push(p), getUnfinishedCycles: async () => unfinished };
+  const repo = { setDistributionState: async (p) => gauges.push(p), getUnfinishedCycles: async () => unfinished, getOrphanedSends: async () => orphans };
   const cycle = {
     getLaunch: async () => ({}), checkRecipient: async () => ({ ok: true }), resumeUnfinished: async () => [],
     run: async () => { runs.push(1); return { id: 9, status: 'complete', quote_distributed: 0.7, finished_at: '2026-11-28T00:00:00.000Z' }; },
@@ -235,4 +235,24 @@ test('exclusive runs fn under the cycle\'s run flag: skipped while a cycle runs,
   assert.equal(s.getState().isRunning, false, 'the flag is released');
   await assert.rejects(s.exclusive(async () => { throw new Error('boom'); }), /boom/);
   assert.equal(s.getState().isRunning, false, 'and released on a throw too');
+});
+
+// final fixes C1 (b): a recovery's send that may have gone out holds every cycle
+
+const ORPHAN = [{ cycle_id: 4, leg: 'buyback', step: 'swap#2' }];
+const ORPHAN_REASON = "a recovery's send may have gone out (cycle 4 buyback/swap#2); run the same recovery again to settle it";
+
+test("C1: POST /run holds while a recovery's send may have gone out, naming it", async () => {
+  const { s, runs, gauges } = harness({ orphans: ORPHAN });
+  assert.deepEqual(await s.triggerNow(), { skipped: true, reason: ORPHAN_REASON });
+  assert.equal(runs.length, 0);
+  assert.equal(gauges.at(-1).status, 'collecting');
+});
+
+test("C1: a trigger tick over the threshold holds while a recovery's send may have gone out", async () => {
+  const { s, runs } = harness({ orphans: ORPHAN });
+  const r = await s.pollOnce('trigger', { mayFire: true });
+  assert.equal(r.ran, false);
+  assert.equal(r.reason, ORPHAN_REASON);
+  assert.equal(runs.length, 0);
 });
