@@ -228,17 +228,36 @@ paid this wallet nothing, finish the cycle as `failed`.
 
 Only one `bot.js` may run against a database and wallet: a second would resume the first one's
 running cycle and race it for the wallet's nonces. The bot takes a lock in MongoDB (`state`
-collection, `_id: 'bot-lock'`, holding its host, pid and expiry) right after it connects, and
-refuses to start while another live bot holds it: `another moontra bot holds the lock (host h, pid
-p) until t; stop it first`.
+collection, `_id: 'bot-lock'`, holding its host, pid and expiry) right after it connects.
 
-The lock is a 3-minute lease renewed on every scheduler tick, so keep `POLL_SCHEDULE` ticking more
-often than every 3 minutes (the default is every minute). A shutdown (`SIGINT`/`SIGTERM`, as
-`pm2 restart` sends) stops the schedule, waits up to 60 seconds for a run in progress, then releases
-the lock; `ecosystem.config.js` gives pm2 a matching `kill_timeout`. A bot that dies without
-releasing it (a crash, a `kill -9`) leaves the lock to expire within 3 minutes; until then a new
-bot refuses to start. If a bot ever finds its lock taken by another, it stops its schedule, logs
-`LOCK LOST`, and refuses every send (`POST /run`, recovery, every tick) until it is restarted.
+**At start, a lock held by another bot is watched, not refused at once.** The bot logs once and
+checks the lock every 10 seconds until 15 seconds past its expiry:
+
+- if the holder renews it meanwhile, it is a live bot, and this one refuses to start:
+  `another moontra bot holds the lock (host h, pid p) until t; stop it first`;
+- if nobody renews it, it is a dead bot's lock (a crash, a `kill -9`), and this one takes it over.
+
+So after a crash the restarted bot waits out the stale lock, at most about 3 minutes, instead of
+exiting into pm2's restart limit, and its operator port opens once it has the lock.
+
+**The lease** lasts 3 minutes. The bot renews it every 60 seconds on its own timer, and on every
+scheduler tick, so it never depends on `POLL_SCHEDULE`. If a bot ever finds its lock taken by
+another, it stops its schedule, logs `LOCK LOST`, and refuses every send (`POST /run`, recovery,
+every tick) until it is restarted.
+
+**A shutdown** (`SIGINT`/`SIGTERM`, as `pm2 restart` sends) works in this order:
+
+1. Nothing new may start: ticks, `POST /run` and recovery refuse, and the renewal timer stops, so
+   nothing can renew or re-create the lock.
+2. The operator port closes.
+3. The bot waits up to 60 seconds for a run in progress.
+4. It releases the lock last, then exits.
+
+`ecosystem.config.js` gives pm2 a matching `kill_timeout`.
+
+**Keep the clocks in sync.** Every bot judges the lease's expiry by its own clock, so the hosts must
+keep their clocks synced (NTP; `timedatectl` shows `System clock synchronized: yes`). A host whose
+clock runs minutes fast could see a live lock as expired.
 
 ## Configuration
 

@@ -148,17 +148,20 @@ async function holdReason(repo) {
 }
 
 const LOCK_LOST = 'this bot lost its lock to another moontra bot; it sends nothing until it is restarted';
+const STOPPING = 'the bot is shutting down; nothing new starts';
 
 // renewLock: async () => boolean, renewing the single-bot lock (repo.acquireBotLock); true while
 // it is ours. Without one (tests) the lock is taken as held.
 function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readClaimable, renewLock = null, cronLib = cron, log = (m) => console.log(`[moontra-bot] ${m}`), warn = (m) => console.warn(`[moontra-bot] ${m}`) }) {
   const readRaw = readClaimable || ((launch) => claimableRaw(chain, launch));
-  const state = { tasks: [], paused: false, isRunning: false, lastRunAt: null, lastResult: null, lastClaimable: null, lastPriceUsd: null, lastClaimableUsd: null, lastTrigger: null, startedAt: null, lockLost: null };
+  const state = { tasks: [], paused: false, isRunning: false, lastRunAt: null, lastResult: null, lastClaimable: null, lastPriceUsd: null, lastClaimableUsd: null, lastTrigger: null, startedAt: null, lockLost: null, stopping: false };
 
   // Renews the lock; null while it is ours, else why nothing may be sent now. A renewal that
   // errors refuses this one attempt; a lock another bot holds is lost for good: the scheduler stops
-  // and every send path refuses until this process is restarted.
+  // and every send path refuses until this process is restarted. Once shutdown has begun nothing
+  // renews it, so nothing can re-create a lock the shutdown released.
   async function keepLock() {
+    if (state.stopping) return STOPPING;
     if (state.lockLost) return state.lockLost;
     if (!renewLock) return null;
     let ours;
@@ -190,6 +193,7 @@ function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readCl
   // beside a recovery's send that may have gone out (its nonce is not ours to take).
   // `resumed`: this tick already resumed, under the same run flag.
   async function runGuarded({ resumed = false } = {}) {
+    if (state.stopping) return { held: true, reason: STOPPING };
     if (state.lockLost) return { held: true, reason: state.lockLost };
     if (!resumed) {
       await cycle.resumeUnfinished();
@@ -278,6 +282,7 @@ function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readCl
 
   // POST /run: no gate and no pause check, as in artificialneko-api.
   async function triggerNow() {
+    if (state.stopping) return { skipped: true, reason: STOPPING };
     if (state.lockLost) return { skipped: true, reason: state.lockLost };
     if (state.isRunning) return { skipped: true, reason: 'cycle already running' };
     state.isRunning = true;
@@ -300,12 +305,12 @@ function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readCl
       claimEveryUsd: config.claimEveryUsd, claimEveryTokens: config.claimEveryTokens,
       paused: state.paused, isRunning: state.isRunning, lastRunAt: state.lastRunAt, lastResult: state.lastResult,
       lastClaimable: state.lastClaimable, lastPriceUsd: state.lastPriceUsd, lastClaimableUsd: state.lastClaimableUsd,
-      lastTrigger: state.lastTrigger, startedAt: state.startedAt, lockLost: state.lockLost,
+      lastTrigger: state.lastTrigger, startedAt: state.startedAt, lockLost: state.lockLost, stopping: state.stopping,
     };
   }
 
   function start() {
-    if (state.tasks.length || state.lockLost) return getState();
+    if (state.tasks.length || state.lockLost || state.stopping) return getState();
     const plan = planTasks({ pollSchedule: config.pollSchedule, triggerSchedule: config.triggerSchedule });
     state.startedAt = new Date().toISOString();
     state.tasks = plan.map((t) => cronLib.schedule(t.schedule, () => pollOnce(t.trigger, { mayFire: t.mayFire }).catch((err) => warn(`tick failed: ${err.message}`))));
@@ -313,11 +318,15 @@ function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readCl
     return getState();
   }
   function stop() { for (const t of state.tasks) t.stop(); state.tasks = []; }
+  // Shutdown's first step: from here on no tick, POST /run, recovery or renewal starts anything.
+  // A run already in progress carries on; shutdown waits for it.
+  function finalStop() { state.stopping = true; stop(); return getState(); }
   const pause = () => { state.paused = true; return getState(); };
   const resume = () => { state.paused = false; return getState(); };
 
   // Anything else that sends from the wallet (a leg recovery) runs under the cycle's run flag.
   async function exclusive(fn) {
+    if (state.stopping) return { skipped: true, reason: STOPPING };
     if (state.lockLost) return { skipped: true, reason: state.lockLost };
     if (state.isRunning) return { skipped: true, reason: 'cycle already running' };
     state.isRunning = true;
@@ -328,7 +337,8 @@ function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readCl
     } finally { state.isRunning = false; }
   }
 
-  return { start, stop, pause, resume, triggerNow, pollOnce, getState, exclusive };
+  // renew: the tick's lock renewal, for bot.js's own 60 s timer (the lost-lock path included).
+  return { start, stop, finalStop, pause, resume, triggerNow, pollOnce, getState, exclusive, renew: keepLock };
 }
 
 module.exports = { createRewardScheduler, planTasks, shouldFire, gaugeThreshold, finishedGauge, holdReason, orphanReason };

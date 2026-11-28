@@ -14,10 +14,16 @@ const { createOperatorRouter } = require('./src/routes/operator');
 const log = (m) => console.log(`[moontra-bot] ${m}`);
 const warn = (m) => console.warn(`[moontra-bot] ${m}`);
 
-// The single-bot lease: renewed on every scheduler tick, so it outlives a tick gap of up to 3 minutes.
+// The single-bot lease, renewed every LOCK_RENEW_MS on its own timer (and on every tick), so it
+// never depends on POLL_SCHEDULE.
 const LOCK_TTL_MS = 180_000;
+const LOCK_RENEW_MS = 60_000;
+// A lock held by another owner is watched this often, until LOCK_GRACE_MS past its expiry.
+const LOCK_POLL_MS = 10_000;
+const LOCK_GRACE_MS = 15_000;
 // How long a shutdown waits for a run in progress (ecosystem.config.js gives pm2 a longer kill_timeout).
 const SHUTDOWN_WAIT_MS = 60_000;
+const defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function buildApp(deps) {
   const app = express();
@@ -30,28 +36,66 @@ function buildApp(deps) {
   return app;
 }
 
-// One live bot per database and wallet: a second one would resume this one's running cycle and
-// race it for the wallet's nonces.
-async function takeLock(store, owner, ttlMs = LOCK_TTL_MS) {
-  if (await store.acquireBotLock(owner, ttlMs)) return;
-  const held = (await store.getBotLock()) || {};
-  const until = held.expiresAt ? new Date(held.expiresAt).toISOString() : 'unknown';
-  throw new Error(`another moontra bot holds the lock (host ${held.host ?? 'unknown'}, pid ${held.pid ?? 'unknown'}) until ${until}; stop it first`);
+const expiryOf = (l) => (l && l.expiresAt ? new Date(l.expiresAt).getTime() : null);
+function refusal(held) {
+  const l = held || {};
+  const until = l.expiresAt ? new Date(l.expiresAt).toISOString() : 'unknown';
+  return new Error(`another moontra bot holds the lock (host ${l.host ?? 'unknown'}, pid ${l.pid ?? 'unknown'}) until ${until}; stop it first`);
 }
 
-// SIGINT/SIGTERM. Once only: a second signal waits on the first. The schedule stops at once; a run
-// in progress (a cycle, a resume, a recovery) gets up to waitMs to finish, so its sends are
-// settled rather than cut off; then the lock is released and the server and database closed.
-function createShutdown({ getScheduler, getServer, db: database, repo: store, owner, log: say = log, warn: alarm = warn,
-  exit = (code) => process.exit(code), sleep = (ms) => new Promise((r) => setTimeout(r, ms)), now = Date.now,
+// One live bot per database and wallet: a second one would resume this one's running cycle and
+// race it for the wallet's nonces. A lock another owner holds is watched until 15 s past its
+// expiry: a live bot renews it within a minute (then this one refuses), a crashed bot's lock is
+// never renewed (then this one takes it). Waiting, rather than exiting, keeps pm2 from giving up
+// on restarts that would each be refused until the stale lock expired.
+async function takeLock(store, owner, ttlMs = LOCK_TTL_MS, { now = Date.now, sleep = defaultSleep, log: say = log, pollMs = LOCK_POLL_MS, graceMs = LOCK_GRACE_MS } = {}) {
+  const acquire = () => store.acquireBotLock(owner, ttlMs, { now: new Date(now()) });
+  if (await acquire()) return;
+  const held = await store.getBotLock();
+  if (!held) { if (await acquire()) return; throw refusal(await store.getBotLock()); }
+  const seen = expiryOf(held);
+  say(`another moontra bot holds the lock (host ${held.host ?? 'unknown'}, pid ${held.pid ?? 'unknown'}) until ${new Date(seen).toISOString()}; waiting to see whether it is still renewed (until ${new Date(seen + graceMs).toISOString()})`);
+  while (now() < seen + graceMs) {
+    await sleep(pollMs);
+    const cur = await store.getBotLock();
+    if (!cur) { // released meanwhile: take it, unless another bot just did
+      if (await acquire()) return;
+      throw refusal(await store.getBotLock());
+    }
+    if (cur.owner !== held.owner || expiryOf(cur) !== seen) throw refusal(cur); // renewed: a live bot
+  }
+  // Not renewed through its expiry and the grace period: a dead bot's lock.
+  if (await acquire()) return;
+  throw refusal(await store.getBotLock());
+}
+
+// The lease's own renewal timer: every LOCK_RENEW_MS, unref'd so it never keeps the process
+// alive. `renew` is the scheduler's (a lost lock takes its lost-lock path); shutdown stops it.
+function startRenewal({ renew, everyMs = LOCK_RENEW_MS, setIntervalFn = setInterval, clearIntervalFn = clearInterval, warn: alarm = warn }) {
+  const handle = setIntervalFn(() => Promise.resolve().then(renew).catch((err) => alarm(`lock renewal failed: ${err.message}`)), everyMs);
+  if (handle && typeof handle.unref === 'function') handle.unref();
+  return { stop: () => clearIntervalFn(handle) };
+}
+
+// SIGINT/SIGTERM. Once only: a second signal waits on the first. First nothing new may start
+// (the scheduler's final stop, which also ends every lock renewal) and the renewal timer and the
+// HTTP server are closed; a run in progress (a cycle, a resume, a recovery) then gets up to waitMs
+// to finish, so its sends are settled rather than cut off; the lock is released last, then the
+// database is closed.
+function createShutdown({ getScheduler, getServer, getRenewer = () => null, db: database, repo: store, owner, log: say = log, warn: alarm = warn,
+  exit = (code) => process.exit(code), sleep = defaultSleep, now = Date.now,
   waitMs = SHUTDOWN_WAIT_MS, pollMs = 500, logEveryMs = 5000 }) {
   let done = null;
   return function shutdown(signal = 'shutdown') {
     if (done) { say(`${signal}: already shutting down`); return done; }
     done = (async () => {
-      say(`${signal}: stopping the schedule`);
+      say(`${signal}: stopping; nothing new starts`);
       const scheduler = getScheduler();
-      if (scheduler) scheduler.stop();
+      if (scheduler) scheduler.finalStop();
+      const renewer = getRenewer();
+      if (renewer) renewer.stop();
+      const server = getServer();
+      if (server) server.close();
       const running = () => Boolean(scheduler && scheduler.getState().isRunning);
       const deadline = now() + waitMs;
       let nextLog = now();
@@ -64,8 +108,6 @@ function createShutdown({ getScheduler, getServer, db: database, repo: store, ow
       }
       if (running()) alarm(`a run is still in progress after ${Math.round(waitMs / 1000)} s; exiting anyway: its sends are on the ledger and the next start settles them`);
       try { await store.releaseBotLock(owner); } catch (err) { alarm(`could not release the bot lock: ${err.message}`); }
-      const server = getServer();
-      if (server) server.close();
       try { await database.close(); } catch (err) { alarm(`closing the database failed: ${err.message}`); }
       exit(0);
     })();
@@ -90,18 +132,19 @@ async function main() {
   const owner = randomBytes(16).toString('hex');
   await takeLock(repo, owner);
 
-  let scheduler = null;
+  // Built before anything else, so the lease is renewed on its own timer from here on.
+  const chain = createChainContext({ config, wallet, repo });
+  const cycle = createCycle({ config, repo, chain, log, warn });
+  const getPriceUsd = async () => (await getQuotePrice()).priceUsd;
+  const scheduler = createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, renewLock: () => repo.acquireBotLock(owner, LOCK_TTL_MS), log, warn });
+  const renewer = startRenewal({ renew: () => scheduler.renew() });
+
   let server = null;
-  const shutdown = createShutdown({ getScheduler: () => scheduler, getServer: () => server, db, repo, owner });
+  const shutdown = createShutdown({ getScheduler: () => scheduler, getServer: () => server, getRenewer: () => renewer, db, repo, owner });
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
 
   try {
-    const chain = createChainContext({ config, wallet, repo });
-    const cycle = createCycle({ config, repo, chain, log, warn });
-    const getPriceUsd = async () => (await getQuotePrice()).priceUsd;
-    scheduler = createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, renewLock: () => repo.acquireBotLock(owner, LOCK_TTL_MS), log, warn });
-
     if (config.tokenAddress) {
       const launch = await cycle.getLaunch();
       const problems = await trustProblems(chain, launch);
@@ -136,7 +179,9 @@ async function main() {
       if (held) warn(`no new cycle will start: ${held}`);
     }
   } catch (err) {
-    if (scheduler) scheduler.stop();
+    // A failed start: nothing may renew (or re-create) the lock once it is released.
+    scheduler.finalStop();
+    renewer.stop();
     if (server) server.close();
     await repo.releaseBotLock(owner).catch(() => {});
     throw err;
@@ -147,4 +192,4 @@ if (require.main === module) {
   main().catch((err) => { console.error(`[moontra-bot] ${err.message}`); process.exit(1); });
 }
 
-module.exports = { buildApp, main, takeLock, createShutdown, LOCK_TTL_MS, SHUTDOWN_WAIT_MS };
+module.exports = { buildApp, main, takeLock, startRenewal, createShutdown, LOCK_TTL_MS, LOCK_RENEW_MS, SHUTDOWN_WAIT_MS };

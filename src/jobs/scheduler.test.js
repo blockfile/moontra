@@ -456,3 +456,40 @@ test('R2: POST /run settles orphaned sends before it decides whether to hold', a
   assert.equal(settles.length, 1);
   assert.deepEqual(order, ['resume', 'settle']);
 });
+
+// final fixes wave 2 R3: a final stop for shutdown, and a renewal the bot can call on its own timer
+
+test('R3: after finalStop nothing starts: ticks, POST /run and recovery refuse, the lock is not renewed, the schedule stays stopped', async () => {
+  const { s, runs, stops, renewals } = lockHarness(() => true);
+  s.start();
+  s.finalStop();
+  assert.equal(stops.length, 2, 'both cron tasks stopped');
+  assert.equal(s.getState().stopping, true);
+  const tick = await s.pollOnce('trigger', { mayFire: true });
+  assert.equal(tick.ran, false);
+  assert.match(tick.reason, /shutting down/);
+  const run = await s.triggerNow();
+  assert.equal(run.skipped, true);
+  assert.match(run.reason, /shutting down/);
+  let called = 0;
+  const ex = await s.exclusive(async () => { called += 1; });
+  assert.match(ex.reason, /shutting down/);
+  assert.equal(called, 0);
+  assert.match(await s.renew(), /shutting down/);
+  assert.equal(renewals.length, 0, 'nothing renews (or re-creates) the lock once shutdown began');
+  s.start();
+  s.finalStop();
+  assert.equal(stops.length, 2, 'start() registered no new tasks after the final stop');
+  assert.equal(runs.length, 0);
+});
+
+test('R3: renew() is the tick renewal: null while the lock is ours, the lost-lock path when it is not', async () => {
+  let ours = true;
+  const { s, stops } = lockHarness(() => ours);
+  s.start();
+  assert.equal(await s.renew(), null);
+  ours = false;
+  assert.match(await s.renew(), /lost its lock/);
+  assert.equal(stops.length, 2);
+  assert.match(s.getState().lockLost, /lost its lock/);
+});

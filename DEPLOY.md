@@ -395,12 +395,15 @@ quote is not enabled. Do not go live until `npm run check` shows `launch` as `�
 **`pm2 list` is empty but the bot is running.** Two pm2 daemons: something was started under a
 different account. Everything here runs as root; check with `whoami` before any pm2 command.
 
-**`another moontra bot holds the lock (host …, pid …) until …; stop it first`.** A bot is already
-running against this database (a second pm2 daemon, or a laptop pointed at the hosted URI). Only one
-may run: stop the one named. If that process is gone (it crashed, or was killed before it could
-release the lock), the lock frees itself at the time shown, at most 3 minutes on; if pm2 gave up on
-the bot meanwhile (`errored` in `pm2 status`), `pm2 restart moontra-bot`. See "One bot at a time" in
-`README.md`.
+**`another moontra bot holds the lock (host …, pid …) until …; stop it first`.** A live bot is
+already running against this database (a second pm2 daemon, or a laptop pointed at the hosted URI):
+the starting bot saw it renew its lock. Only one may run: stop the one named.
+
+**The bot logs `waiting to see whether it is still renewed` and its port stays closed.** It found a
+lock it does not hold, typically one left by a bot that crashed or was killed before it could
+release it. It checks every 10 s and takes the lock 15 s past its expiry if nobody renews it, at
+most about 3 minutes on; the wait-for-port loops above simply wait longer. See "One bot at a time"
+in `README.md`.
 
 **`npm ci` says it needs an existing package-lock.json.** The clone did not finish. Re-run it and let
 it complete.
