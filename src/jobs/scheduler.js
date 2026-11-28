@@ -122,11 +122,11 @@ function planTasks({ pollSchedule, triggerSchedule }) {
 /**
  * Pure: the gauge after a cycle finishes. The tank is empty again, and the
  * marker moves so the site knows a payout landed and resets its animation —
- * but ONLY for a cycle that actually distributed. A cycle that claimed nothing
- * must not look like a distribution.
+ * but ONLY for a cycle that actually distributed. A cycle that claimed nothing,
+ * or a dry run that sent nothing, must not look like a distribution.
  */
 function finishedGauge(cycle) {
-  const paid = cycle && cycle.status === 'complete' && (cycle.quote_distributed || 0) > 0;
+  const paid = Boolean(cycle) && !cycle.dry_run && cycle.status === 'complete' && (cycle.quote_distributed || 0) > 0;
   return {
     collectedQuote: 0,
     collectedUsd: 0,
@@ -196,7 +196,8 @@ function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readCl
     if (reason) return { held: true, reason };
     const c = await cycle.run();
     state.lastResult = { id: c.id, status: c.status };
-    await recordGauge(finishedGauge(c));
+    // A dry run sent nothing: the public gauge keeps its real claimable, and no marker moves.
+    if (!config.dryRun) await recordGauge(finishedGauge(c));
     return { cycle: c };
   }
 
@@ -239,7 +240,8 @@ function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readCl
       await recordGauge({
         collectedQuote: claimable, collectedUsd: priced ? claimable * priceUsd : gate.usd, priceUsd,
         thresholdUsd: t.thresholdUsd, thresholdQuote: t.thresholdQuote, triggerMode: config.triggerMode,
-        status: gate.fire && mayFire ? 'distributing' : 'collecting',
+        // The claimable is real chain data in every mode; 'distributing' is shown only for a live payout.
+        status: gate.fire && mayFire && !config.dryRun ? 'distributing' : 'collecting',
       });
       if (mayFire) state.lastTrigger = { at: new Date().toISOString(), fired: gate.fire, reason: gate.reason, usd: gate.usd };
       if (!gate.fire) {
@@ -265,7 +267,7 @@ function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readCl
       const lockProblem = await keepLock(); // under the run flag, so nothing else starts meanwhile
       if (lockProblem) return { skipped: true, reason: lockProblem };
       state.lastRunAt = new Date().toISOString();
-      await recordGauge({ status: 'distributing' });
+      if (!config.dryRun) await recordGauge({ status: 'distributing' });
       const r = await runGuarded();
       if (r.held) { await recordGauge({ status: 'collecting' }); return { skipped: true, reason: r.reason }; }
       return r.cycle;

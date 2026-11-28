@@ -14,6 +14,7 @@
 const config = require('../config');
 const repo = require('../db/repository');
 const { cachedByKey } = require('./cache');
+const { txUrlFor } = require('./rewardsfeed');
 
 /**
  * One stored buyback step -> one feed row.
@@ -36,7 +37,8 @@ function toRow(row, explorerTxBase = config.explorerTxBase) {
     quoteSpent: detail.quoteSpent ?? null,
     quoteSymbol: config.quoteSymbol || null,
     txHash: row.signature || null,
-    txUrl: row.signature ? `${explorerTxBase}${row.signature}` : null,
+    // No explorer base (EXPLORER_TX_BASE blank): no link, never "null0x…".
+    txUrl: txUrlFor(row.signature, explorerTxBase),
     timestamp: row.at || row.created_at || null,
   };
 }

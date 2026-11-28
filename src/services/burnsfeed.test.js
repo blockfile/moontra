@@ -62,3 +62,9 @@ test('a burn row names both tickers', () => {
   assert.strictEqual(row.symbol, 'MOONTRA', 'what was destroyed');
   assert.strictEqual(row.quoteSymbol, 'MONTRA', 'what paid for it');
 });
+
+test('I5: with no explorer base a burn row has no link, not "null0x…" (reviewer probe P1)', () => {
+  const row = toRow({ id: 1, signature: '0x' + 'a'.repeat(64), detail: { tokensBought: 5 } }, null);
+  assert.strictEqual(row.txHash, '0x' + 'a'.repeat(64));
+  assert.strictEqual(row.txUrl, null);
+});

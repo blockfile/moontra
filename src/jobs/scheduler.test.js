@@ -378,3 +378,38 @@ test('I2: POST /run and recovery renew the lock before they send', async () => {
   assert.equal(renewals.length, 2);
   assert.equal(runs.length, 1);
 });
+
+// final fixes I4: a dry-run process never shows a distribution on the public gauge
+
+test('I4: a dry-run trigger tick that fires writes the collecting gauge, never distributing, never the finished marker', async () => {
+  const { s, gauges, runs } = harness({ over: { dryRun: true } });
+  const r = await s.pollOnce('trigger', { mayFire: true });
+  assert.equal(r.ran, true);
+  assert.equal(runs.length, 1);
+  assert.ok(gauges.length >= 1, 'the collecting gauge is still written: the claimable is real chain data');
+  assert.equal(gauges[0].status, 'collecting');
+  assert.equal(gauges[0].collectedQuote, 1);
+  assert.ok(gauges.every((g) => g.status !== 'distributing'));
+  assert.ok(gauges.every((g) => g.lastDistributionId === undefined && g.lastDistributionAt === undefined));
+  assert.ok(gauges.every((g) => g.collectedQuote !== 0), 'a dry run does not empty the tank either');
+});
+
+test('I4: a dry-run POST /run never writes distributing or the finished marker', async () => {
+  const { s, gauges, runs } = harness({ over: { dryRun: true } });
+  await s.triggerNow();
+  assert.equal(runs.length, 1);
+  assert.ok(gauges.every((g) => g.status !== 'distributing' && g.lastDistributionId === undefined));
+});
+
+test('I4: a live POST /run still marks distributing, then the finished marker', async () => {
+  const { s, gauges } = harness({ over: { dryRun: false } });
+  await s.triggerNow();
+  assert.equal(gauges[0].status, 'distributing');
+  assert.equal(gauges.at(-1).lastDistributionId, '9');
+});
+
+test('I4: a dry-run cycle never moves the marker, even through finishedGauge alone (reviewer probe P2)', () => {
+  const g = finishedGauge({ id: 5, status: 'complete', dry_run: 1, quote_distributed: 700, finished_at: 'T' });
+  assert.equal(g.lastDistributionId, undefined);
+  assert.equal(g.lastDistributionAt, undefined);
+});
