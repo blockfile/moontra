@@ -1,0 +1,379 @@
+'use strict';
+
+const { getDb } = require('./index');
+
+const NO_ID = { projection: { _id: 0 } };
+
+// A real on-chain transaction hash. Dry-run rows are stored as `dry_<hash>`, so
+// status alone cannot tell a simulated payout from a real one; this can.
+const REAL_TX_HASH = '^0x[0-9a-fA-F]{64}$';
+
+const CYCLE_FIELDS = [
+  'status', 'mode', 'note', 'error', 'quote_claimed', 'claimed_raw', 'split_raw',
+  'quote_distributed', 'quote_burned', 'tokens_burned', 'quote_gas', 'hype_expected',
+];
+
+/** Atomic numeric auto-increment, mirroring simple rowids. */
+async function nextId(name) {
+  const db = getDb();
+  const doc = await db.collection('counters').findOneAndUpdate(
+    { _id: name },
+    { $inc: { seq: 1 } },
+    { upsert: true, returnDocument: 'after' }
+  );
+  // mongodb v6 returns the document directly; older shapes nest it under .value
+  return (doc && doc.seq) ?? (doc && doc.value && doc.value.seq);
+}
+
+async function createCycle({ dryRun }) {
+  const db = getDb();
+  const id = await nextId('cycles');
+  await db.collection('cycles').insertOne({
+    id,
+    status: 'running',
+    started_at: new Date().toISOString(),
+    finished_at: null,
+    dry_run: dryRun ? 1 : 0,
+    note: null,
+    error: null,
+  });
+  return id;
+}
+
+function pickFields(fields) {
+  const $set = {};
+  for (const key of CYCLE_FIELDS) {
+    if (fields[key] !== undefined) $set[key] = fields[key];
+  }
+  return $set;
+}
+
+/** Set whitelisted fields only; does not finish the cycle. */
+async function updateCycle(id, fields) {
+  const $set = pickFields(fields);
+  if (Object.keys($set).length === 0) return;
+  await getDb().collection('cycles').updateOne({ id }, { $set });
+}
+
+/** Like updateCycle, plus finished_at (now unless given). */
+async function finishCycle(id, fields) {
+  const $set = { finished_at: fields.finished_at ?? new Date().toISOString(), ...pickFields(fields) };
+  await getDb().collection('cycles').updateOne({ id }, { $set });
+}
+
+async function addStep({ cycleId, name, status, signature = null, detail = null }) {
+  const db = getDb();
+  const id = await nextId('steps');
+  await db.collection('steps').insertOne({
+    id,
+    cycle_id: cycleId,
+    name,
+    status,
+    signature: signature ?? null,
+    detail: detail ?? null,
+    created_at: new Date().toISOString(),
+  });
+}
+
+async function getCycleWithSteps(id) {
+  const db = getDb();
+  const cycle = await db.collection('cycles').findOne({ id }, NO_ID);
+  if (!cycle) return null;
+  const steps = await db
+    .collection('steps')
+    .find({ cycle_id: id }, NO_ID)
+    .sort({ id: 1 })
+    .toArray();
+  return { ...cycle, steps };
+}
+
+async function getCycles(limit, offset) {
+  const db = getDb();
+  const total = await db.collection('cycles').countDocuments();
+  const items = await db
+    .collection('cycles')
+    .find({}, NO_ID)
+    .sort({ id: -1 })
+    .skip(offset)
+    .limit(limit)
+    .toArray();
+  return { total, items };
+}
+
+async function getLastCycle() {
+  const db = getDb();
+  const last = await db.collection('cycles').find({}, NO_ID).sort({ id: -1 }).limit(1).toArray();
+  return last.length ? getCycleWithSteps(last[0].id) : null;
+}
+
+/** Cycles still marked running, oldest first (a crash left them open). */
+async function getUnfinishedCycles() {
+  return getDb().collection('cycles').find({ status: 'running' }, NO_ID).sort({ id: 1 }).toArray();
+}
+
+async function getStats() {
+  const db = getDb();
+  const [row] = await db
+    .collection('cycles')
+    .aggregate([
+      {
+        $group: {
+          _id: null,
+          cycles: { $sum: 1 },
+          completed: { $sum: { $cond: [{ $eq: ['$status', 'complete'] }, 1, 0] } },
+          failed: { $sum: { $cond: [{ $eq: ['$status', 'failed'] }, 1, 0] } },
+          skipped: { $sum: { $cond: [{ $eq: ['$status', 'skipped'] }, 1, 0] } },
+          total_quote_distributed: { $sum: { $ifNull: ['$quote_distributed', 0] } },
+        },
+      },
+    ])
+    .toArray();
+
+  // Sum claimed from the claim STEPS, not the cycles: a step is recorded the
+  // moment a claim succeeds, while cycles.quote_claimed is only set at finish.
+  const [claimRow] = await db
+    .collection('steps')
+    .aggregate([
+      { $match: { name: 'claim', status: 'ok' } },
+      { $group: { _id: null, quote: { $sum: { $ifNull: ['$detail.quoteClaimed', 0] } } } },
+    ])
+    .toArray();
+
+  return {
+    ...(row || { cycles: 0, completed: 0, failed: 0, skipped: 0, total_quote_distributed: 0 }),
+    total_quote_claimed: claimRow ? claimRow.quote : 0,
+  };
+}
+
+/** Failed reward/buyback/gas/dev steps, newest first. */
+async function getFailedLegs(limit = 20) {
+  return getDb()
+    .collection('steps')
+    .find(
+      { status: 'failed', name: { $in: ['reward', 'buyback', 'gas', 'dev'] } },
+      { projection: { _id: 0, cycle_id: 1, name: 1, detail: 1, created_at: 1 } }
+    )
+    .sort({ id: -1 })
+    .limit(limit)
+    .toArray();
+}
+
+/**
+ * Upsert the ledger row for one send, keyed by {cycle_id, leg, step}. `raw`
+ * (the signed bytes) is written only when given, so a later 'mined' write
+ * keeps the bytes the resume path needs.
+ */
+async function recordSend({ cycleId, leg, step, status, raw, hash, nonce, dryRun, from, error }) {
+  const $set = {
+    status,
+    hash: hash ?? null,
+    nonce: nonce ?? null,
+    from: from ?? null,
+    dry_run: dryRun ? 1 : 0,
+    at: new Date().toISOString(),
+  };
+  if (raw !== undefined && raw !== null) $set.raw = raw;
+  if (error !== undefined && error !== null) $set.error = error;
+  await getDb()
+    .collection('sends')
+    .updateOne({ cycle_id: cycleId, leg, step }, { $set }, { upsert: true });
+}
+
+async function findSend({ cycleId, leg, step }) {
+  return getDb().collection('sends').findOne({ cycle_id: cycleId, leg, step }, NO_ID);
+}
+
+/** Live sends that were signed or sent but never confirmed, oldest first. */
+async function getUnsettledSends() {
+  return getDb()
+    .collection('sends')
+    .find(
+      { status: { $in: ['signed', 'sent'] }, dry_run: 0, raw: { $exists: true, $ne: null } },
+      NO_ID
+    )
+    .sort({ at: 1 })
+    .toArray();
+}
+
+/**
+ * Record one distribution. Idempotent per (cycleId, signature): a cycle resumed
+ * after a crash returns the existing row's id and writes nothing.
+ */
+async function addDistribution({
+  cycleId, token, rewardToken, amountRaw, amountUi, transferSignature, signature,
+  receivedRaw = null, parked = null, status = 'ok',
+}) {
+  const db = getDb();
+  if (signature !== null && signature !== undefined) {
+    const existing = await db
+      .collection('distributions')
+      .findOne({ cycle_id: cycleId, signature }, NO_ID);
+    if (existing) return existing.id;
+  }
+  const id = await nextId('distributions');
+  await db.collection('distributions').insertOne({
+    id,
+    cycle_id: cycleId,
+    token: String(token).toLowerCase(),
+    reward_token: String(rewardToken).toLowerCase(),
+    amount_raw: String(amountRaw),
+    amount_ui: amountUi ?? null,
+    transfer_signature: transferSignature ?? null,
+    signature: signature ?? null,
+    received_raw: receivedRaw,
+    parked,
+    status,
+    created_at: new Date().toISOString(),
+  });
+  return id;
+}
+
+/**
+ * One page of real (on-chain) distributions, newest first. The cursor is the
+ * numeric id of the last row served. Dry-run rows are excluded HERE: their
+ * `dry_` signature fails the real-hash test.
+ */
+async function getDistributionPage(limit, afterId = null) {
+  const db = getDb();
+  const filter = { status: 'ok', signature: { $regex: REAL_TX_HASH } };
+  if (afterId !== null && afterId !== undefined && afterId !== '') {
+    filter.id = { $lt: Number(afterId) };
+  }
+  // One extra row tells us whether a further page exists.
+  const found = await db
+    .collection('distributions')
+    .find(filter, NO_ID)
+    .sort({ id: -1 })
+    .limit(limit + 1)
+    .toArray();
+
+  const rows = found.slice(0, limit);
+  const more = found.length > limit;
+  const last = rows[rows.length - 1];
+  return { rows, nextCursor: more && last ? String(last.id) : null };
+}
+
+/** Total for ONE reward token, real on-chain distributions only. */
+async function getDistributedTotal(rewardToken) {
+  const db = getDb();
+  const [row] = await db
+    .collection('distributions')
+    .aggregate([
+      {
+        $match: {
+          reward_token: String(rewardToken).toLowerCase(),
+          status: 'ok',
+          signature: { $regex: REAL_TX_HASH },
+        },
+      },
+      {
+        $group: {
+          _id: null,
+          sends: { $sum: 1 },
+          totalUi: { $sum: { $ifNull: ['$amount_ui', 0] } },
+        },
+      },
+      { $project: { _id: 0, sends: 1, totalUi: 1 } },
+    ])
+    .toArray();
+  return { totalUi: row ? row.totalUi : 0, sends: row ? row.sends : 0, holders: null };
+}
+
+/** One page of BURN events (completed buyback steps with a real hash), newest first. */
+async function getBurnPage(limit, afterId = null) {
+  const db = getDb();
+  const filter = {
+    name: 'buyback',
+    status: 'ok',
+    'detail.burned': true,
+    signature: { $regex: REAL_TX_HASH },
+  };
+  if (afterId !== null && afterId !== undefined && afterId !== '') {
+    filter.id = { $lt: Number(afterId) };
+  }
+  const found = await db
+    .collection('steps')
+    .find(filter, NO_ID)
+    .sort({ id: -1 })
+    .limit(limit + 1)
+    .toArray();
+
+  const rows = found.slice(0, limit);
+  const more = found.length > limit;
+  const last = rows[rows.length - 1];
+  return { rows, nextCursor: more && last ? String(last.id) : null };
+}
+
+/**
+ * Everything bought and burned, summed from the buyback STEPS (written the
+ * moment they succeed). Real hash only; `burned: true` excludes the
+ * bought-but-not-burned state.
+ */
+async function getBurnTotal() {
+  const db = getDb();
+  const [row] = await db
+    .collection('steps')
+    .aggregate([
+      {
+        $match: {
+          name: 'buyback',
+          status: 'ok',
+          'detail.burned': true,
+          signature: { $regex: REAL_TX_HASH },
+        },
+      },
+      {
+        $group: {
+          _id: null,
+          burns: { $sum: 1 },
+          tokensBurned: { $sum: { $ifNull: ['$detail.tokensBought', 0] } },
+          quoteSpent: { $sum: { $ifNull: ['$detail.quoteSpent', 0] } },
+        },
+      },
+      { $project: { _id: 0, burns: 1, tokensBurned: 1, quoteSpent: 1 } },
+    ])
+    .toArray();
+  return row || { tokensBurned: 0, quoteSpent: 0, burns: 0 };
+}
+
+/**
+ * The fee gauge the public /distribution endpoint serves. Written by the bot,
+ * read by the API; Mongo is all the two processes share.
+ */
+async function setDistributionState(patch) {
+  const db = getDb();
+  await db.collection('state').updateOne(
+    { _id: 'distribution' },
+    { $set: { ...patch, at: new Date().toISOString() } },
+    { upsert: true }
+  );
+}
+
+async function getDistributionState() {
+  const db = getDb();
+  return db.collection('state').findOne({ _id: 'distribution' }, { projection: { _id: 0 } });
+}
+
+module.exports = {
+  REAL_TX_HASH,
+  createCycle,
+  updateCycle,
+  finishCycle,
+  addStep,
+  getCycleWithSteps,
+  getCycles,
+  getLastCycle,
+  getStats,
+  getUnfinishedCycles,
+  getFailedLegs,
+  recordSend,
+  findSend,
+  getUnsettledSends,
+  addDistribution,
+  getDistributionPage,
+  getDistributedTotal,
+  getBurnTotal,
+  getBurnPage,
+  setDistributionState,
+  getDistributionState,
+};
