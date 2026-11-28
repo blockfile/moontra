@@ -163,4 +163,11 @@ async function settleSend(ctx, row) {
   return settleHeld(ctx, key, row, { kind: 'trade', persist: persistFor(ctx, key) });
 }
 
-module.exports = { runStep, settleSend, ledgerSignature, findLogs, gasLimitFor, LegError, movedNothing, refuseZeroQuote, ZERO_QUOTE, DROP_CONFIRM_MS };
+// A live send for this step that is signed or sent, so may still be on its way. A leg settles such
+// a row (its approvals) before anything that could stop the leg: a quote, a ceiling, a zero check.
+async function heldRow(ctx, key) {
+  const row = await ctx.repo.findSend({ cycleId: key.cycleId, leg: key.leg, step: key.step });
+  return row && !row.dry_run && (row.status === 'signed' || row.status === 'sent') ? row : null;
+}
+
+module.exports = { runStep, settleSend, heldRow, ledgerSignature, findLogs, gasLimitFor, LegError, movedNothing, refuseZeroQuote, ZERO_QUOTE, DROP_CONFIRM_MS };

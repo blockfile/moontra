@@ -169,9 +169,16 @@ longer holds. It also refuses while any other cycle is unfinished or any other s
 its way (`another send may still be on its way (cycle 14 buyback/swap); wait for it to settle`): a
 retry signed beside a held send could take that send's nonce.
 
-If a retry's send may have gone out, run the same recovery again to settle it; until then no new
-cycle starts either (`a recovery's send may have gone out (cycle 12 buyback/swap#2); run the same
-recovery again to settle it`).
+If a retry's send may have gone out, no new cycle starts until it settles (`a recovery's send may
+have gone out (cycle 12 buyback/swap#2); run the same recovery again to settle it`). The bot settles
+such a send by itself on every tick, the way it settles a held cycle's send (a receipt, the
+two-phase drop below, or the identical bytes re-sent), and records nothing else; the hold clears
+once nothing is unsettled. Run the same recovery again to record the leg: for a send that already
+landed it sends nothing new.
+
+A leg also settles its own approvals first: when a resumed leg finds an approval still on its way,
+it settles it before any quote, gas ceiling or zero-quote check can stop the leg, so an approval is
+never left behind.
 
 ## A cycle is held
 

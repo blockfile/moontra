@@ -140,17 +140,18 @@ test('a cycle that distributed NOTHING does not move the marker', () => {
 // the scheduler
 
 function harness({ claimable = 10n ** 18n, price = 30, unfinished = [], orphans = [], over = {} } = {}) {
-  const gauges = []; const runs = []; const resumes = [];
+  const gauges = []; const runs = []; const resumes = []; const settles = []; const order = [];
   const config = { tokenAddress: '0x7a11000000000000000000000000000000007a11', quoteDecimals: 18, quoteSymbol: 'MONTRA',
     triggerMode: 'accumulation', claimEveryUsd: 25, claimEveryTokens: 1000, pollSchedule: '* * * * *', triggerSchedule: '0 * * * *', ...over };
   const repo = { setDistributionState: async (p) => gauges.push(p), getUnfinishedCycles: async () => unfinished, getOrphanedSends: async () => orphans };
   const cycle = {
     getLaunch: async () => ({}), checkRecipient: async () => ({ ok: true }),
-    resumeUnfinished: async () => { resumes.push(s.getState().isRunning); return []; },
+    resumeUnfinished: async () => { order.push('resume'); resumes.push(s.getState().isRunning); return []; },
+    settleOrphans: async () => { order.push('settle'); settles.push(s.getState().isRunning); return []; },
     run: async () => { runs.push(1); return { id: 9, status: 'complete', quote_distributed: 0.7, finished_at: '2026-11-28T00:00:00.000Z' }; },
   };
-  const s = createRewardScheduler({ config, repo, cycle, chain: {}, getPriceUsd: async () => { if (price === null) throw new Error('down'); return price; }, readClaimable: async () => claimable, log: () => {}, warn: () => {} });
-  return { s, gauges, runs, cycle, resumes };
+  const s = createRewardScheduler({ config, repo, cycle, chain: {}, getPriceUsd: async () => { if (price === null) throw new Error('down'); return price; }, readClaimable: async () => { order.push('gate'); return claimable; }, log: () => {}, warn: () => {} });
+  return { s, gauges, runs, cycle, resumes, settles, order };
 }
 
 test('a trigger tick over the threshold runs a cycle and marks the gauge distributed', async () => {
@@ -435,4 +436,23 @@ test('I4: a dry-run cycle never moves the marker, even through finishedGauge alo
   const g = finishedGauge({ id: 5, status: 'complete', dry_run: 1, quote_distributed: 700, finished_at: 'T' });
   assert.equal(g.lastDistributionId, undefined);
   assert.equal(g.lastDistributionAt, undefined);
+});
+
+// final fixes wave 2 R2: ticks settle orphaned sends generically
+
+test('R2: a tick with an orphaned send settles it under the run flag, after resuming and before the gate is read', async () => {
+  for (const [trigger, mayFire] of [['gauge', false], ['trigger', true]]) {
+    const { s, settles, order } = harness({ orphans: ORPHAN, price: 1 });
+    await s.pollOnce(trigger, { mayFire });
+    assert.deepEqual(settles, [true], `${trigger}: settled once, holding the run flag`);
+    assert.deepEqual(order, ['resume', 'settle', 'gate'], trigger);
+  }
+});
+
+test('R2: POST /run settles orphaned sends before it decides whether to hold', async () => {
+  const { s, settles, order } = harness({ orphans: ORPHAN });
+  const r = await s.triggerNow();
+  assert.equal(r.skipped, true); // the fake orphan stays listed, so it still holds
+  assert.equal(settles.length, 1);
+  assert.deepEqual(order, ['resume', 'settle']);
 });

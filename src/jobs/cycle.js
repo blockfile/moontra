@@ -18,7 +18,7 @@ const { payHolders } = require('../chain/reward');
 const { buyAndBurn } = require('../chain/burn');
 const { sellForGas } = require('../chain/gas');
 const { payDev } = require('../chain/devpayout');
-const { ledgerSignature, movedNothing } = require('../chain/steps');
+const { ledgerSignature, movedNothing, settleSend } = require('../chain/steps');
 
 const toStrings = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, String(v)]));
 const toBigs = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, BigInt(v)]));
@@ -48,10 +48,24 @@ function createCycle({ config, repo, chain, log = (m) => console.log(`[moontra-b
     return row && !row.dry_run && !movedNothing(row) ? row : null;
   }
 
+  // A leg's live send rows for one attempt: suffix '' is the cycle's own attempt, '#n' a retry.
+  async function legRows(id, name, suffix = '') {
+    const rows = await repo.getSends({ cycleId: id, leg: name });
+    return rows.filter((r) => !r.dry_run && (suffix ? String(r.step).endsWith(suffix) : !String(r.step).includes('#')));
+  }
+
   // A leg threw something that is not "a send may have gone out". The error type is no proof of
-  // whether money moved, so the ledger's send row decides.
+  // whether money moved, so the ledger's send rows decide.
   async function failed(id, name, base, err, suffix = '') {
     if (err && err.maybeSent) throw err;
+    // Backstop: while any send of this attempt (an approval included) may still be on its way,
+    // the leg is not decided: it stays unfinished, so its send is settled, never orphaned.
+    const held = (await legRows(id, name, suffix)).find((r) => r.status === 'signed' || r.status === 'sent');
+    if (held) {
+      err.maybeSent = true;
+      if (!err.hash) err.hash = held.hash;
+      throw err;
+    }
     const row = await moneyRow(id, name, suffix);
     // No row, or a reverted one: nothing moved.
     if (!row || row.status === 'reverted') {
@@ -120,8 +134,10 @@ function createCycle({ config, repo, chain, log = (m) => console.log(`[moontra-b
     const base = { quoteSpent: ui(amount), quoteSpentRaw: String(amount) };
     let r;
     try {
-      // A swap already in the ledger is being settled, never skipped for a ceiling reached since.
-      r = await sellForGas(chain, { cycleId: id, launch: l, amount, suffix, ignoreCeiling: Boolean(await moneyRow(id, 'gas', suffix)) });
+      // A gas send already in the ledger (the swap or an approval) is being settled, never skipped
+      // for a ceiling reached since.
+      const settling = (await legRows(id, 'gas', suffix)).some((row) => !movedNothing(row));
+      r = await sellForGas(chain, { cycleId: id, launch: l, amount, suffix, ignoreCeiling: settling });
     } catch (err) {
       return failed(id, 'gas', base, err, suffix);
     }
@@ -283,6 +299,32 @@ function createCycle({ config, repo, chain, log = (m) => console.log(`[moontra-b
     return out;
   }
 
+  // An unsettled send whose cycle is no longer running (a recovery's send, an orphan) is settled on
+  // its own, exactly as a resume would: a receipt, the two-phase drop, or the identical bytes
+  // re-sent. Nothing else is recorded: running the same recovery again records its leg. A dry-run
+  // process never touches a live send.
+  async function settleOrphans() {
+    if (chain.dryRun) return [];
+    const out = [];
+    for (const row of await repo.getOrphanedSends()) {
+      const name = `cycle ${row.cycle_id} ${row.leg}/${row.step}`;
+      try {
+        const r = await settleSend(chain, row);
+        out.push({ cycleId: row.cycle_id, leg: row.leg, step: row.step, status: r.dropped ? 'dropped' : 'settled' });
+        log(`orphaned send ${name} ${r.dropped ? 'dropped' : 'settled'}; run the same recovery again to record its leg`);
+      } catch (err) {
+        const now = await repo.findSend({ cycleId: row.cycle_id, leg: row.leg, step: row.step });
+        if (now && now.status !== 'signed' && now.status !== 'sent') {
+          out.push({ cycleId: row.cycle_id, leg: row.leg, step: row.step, status: now.status });
+          log(`orphaned send ${name} is ${now.status}; run the same recovery again to record its leg`);
+        } else {
+          warn(`orphaned send ${name} not settled yet: ${err.message}`);
+        }
+      }
+    }
+    return out;
+  }
+
   // Re-run one failed leg of a finished cycle with the share it recorded, under new step names.
   async function retryLeg(id, leg) {
     const name = leg === 'burn' ? 'buyback' : leg;
@@ -321,7 +363,7 @@ function createCycle({ config, repo, chain, log = (m) => console.log(`[moontra-b
     return { leg: name, status: r.status, cycle: await finish(id, split, { finished_at: c.finished_at }) };
   }
 
-  return { run, resumeUnfinished, retryLeg, getLaunch, checkRecipient, lastFeeCheck: () => feeCheck };
+  return { run, resumeUnfinished, settleOrphans, retryLeg, getLaunch, checkRecipient, lastFeeCheck: () => feeCheck };
 }
 
 module.exports = { createCycle };

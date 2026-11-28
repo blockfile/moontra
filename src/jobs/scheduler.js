@@ -191,7 +191,10 @@ function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readCl
   // `resumed`: this tick already resumed, under the same run flag.
   async function runGuarded({ resumed = false } = {}) {
     if (state.lockLost) return { held: true, reason: state.lockLost };
-    if (!resumed) await cycle.resumeUnfinished();
+    if (!resumed) {
+      await cycle.resumeUnfinished();
+      await cycle.settleOrphans();
+    }
     const reason = await holdReason(repo);
     if (reason) return { held: true, reason };
     const c = await cycle.run();
@@ -207,8 +210,11 @@ function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readCl
     return (await repo.getOrphanedSends()).length > 0;
   }
 
+  // Unfinished cycles are resumed, then orphaned sends settled (as a resume would; nothing else is
+  // recorded), so a hold clears by itself once nothing is unsettled.
   async function resumeHeld() {
     try { await cycle.resumeUnfinished(); } catch (err) { warn(`resuming unfinished cycles failed: ${err.message}`); }
+    try { await cycle.settleOrphans(); } catch (err) { warn(`settling orphaned sends failed: ${err.message}`); }
   }
 
   // Reads the claimable (re-checking the fee recipient) and its price, and writes the gauge.

@@ -557,3 +557,123 @@ for (const [label, to, leg, zero] of [
     assert.equal(world.sent.filter((s) => s.tx.to === to).length, 0, 'no trade, with minOut 0 or otherwise');
   });
 }
+
+// ---- final fixes wave 2 R2: a held approval is settled first, never abandoned as an orphan ----
+const { holdReason, createRewardScheduler } = require('./scheduler');
+const isApproveFor = (spender) => (rec) => rec.tx.to === A.montra && rec.tx.data.startsWith('0x095ea7b3') && rec.tx.data.toLowerCase().includes(spender.slice(2).toLowerCase());
+const noOrphans = async () => { assert.equal(await holdReason(repo), null, 'the bot is not held'); assert.deepEqual(await repo.getOrphanedSends(), []); };
+
+for (const variant of ['zero quote', 'quote read fails']) {
+  test(`R2 (probe N1, ${variant}): a held burn approval is settled before the quote; no orphan, nothing held, recovery works`, async () => {
+    let hold = true; let quoteFails = false;
+    const world = montraWorld({ wallet: wallet.address, claimable: 1000n * E, onSend: (rec) => (hold && isApproveFor(A.router)(rec) ? { receipt: false } : null) });
+    world.setBalance(A.montra, wallet.address, 0n);
+    const router = A.router.toLowerCase();
+    const p = setupWith({ world, handlers: { eth_call: async (q, next) => {
+      if (quoteFails && String(q[0].to).toLowerCase() === router) throw new RpcError({ code: -32005, message: 'this RPC is busy; try again in a second', data: { montra: 'nodes' } });
+      return next();
+    } } });
+    const c = await p.cycle.run();
+    assert.equal(c.status, 'running', 'held at buyback/approve');
+    const approve = await repo.findSend({ cycleId: c.id, leg: 'buyback', step: 'approve' });
+    assert.equal(approve.status, 'sent');
+    hold = false;
+    world.land(approve.hash);
+    if (variant === 'zero quote') world.state.buyOut = () => 0n; else quoteFails = true;
+    const resumed = byId(await p.cycle.resumeUnfinished(), c.id);
+    quoteFails = false;
+    assert.equal(resumed.status, 'complete');
+    assert.equal(step(resumed, 'buyback').status, 'failed');
+    assert.equal((await repo.findSend({ cycleId: c.id, leg: 'buyback', step: 'approve' })).status, 'mined', 'the approval was settled, not abandoned');
+    await noOrphans();
+    world.state.buyOut = (x) => x * 3n;
+    const r = await p.cycle.retryLeg(c.id, 'burn');
+    assert.equal(r.status, 'ok');
+    assert.equal(world.sent.filter(isApproveFor(A.router)).length, 1, 'approved once');
+  });
+}
+
+test('R2 (probe N1-gas): a held Permit2 approval is settled before the zero quote; no orphan, nothing held', async () => {
+  let hold = true;
+  const { world, cycle } = setup({ world: { onSend: (rec) => (hold && isApproveFor(A.permit2)(rec) ? { receipt: false } : null) } });
+  const c = await cycle.run();
+  assert.equal(c.status, 'running');
+  const ap = await repo.findSend({ cycleId: c.id, leg: 'gas', step: 'approve-permit2' });
+  assert.equal(ap.status, 'sent');
+  hold = false;
+  world.state.routeOut = () => 0n;
+  // Not landed yet: the identical bytes are re-sent and the cycle stays held, the approval never abandoned.
+  const still = byId(await cycle.resumeUnfinished(), c.id);
+  assert.equal(still.status, 'running');
+  assert.ok(!still.steps.some((s) => s.name === 'gas'), 'no gas step while its approval is on its way');
+  world.land(ap.hash);
+  const done = byId(await cycle.resumeUnfinished(), c.id);
+  assert.equal(done.status, 'complete');
+  assert.equal(step(done, 'gas').status, 'failed');
+  assert.equal(step(done, 'gas').detail.error, 'the quote for this swap is 0; not trading without a price');
+  assert.equal((await repo.findSend({ cycleId: c.id, leg: 'gas', step: 'approve-permit2' })).status, 'mined');
+  await noOrphans();
+});
+
+test('R2: a held gas approval is settled and its swap done even when the ceiling is reached meanwhile', async () => {
+  let hold = true;
+  const { world, cycle } = setup({ cfg: { gasCeilingHype: 5 }, world: { onSend: (rec) => (hold && isApproveFor(A.permit2)(rec) ? { receipt: false } : null) } });
+  const c = await cycle.run();
+  assert.equal(c.status, 'running');
+  hold = false;
+  world.land((await repo.findSend({ cycleId: c.id, leg: 'gas', step: 'approve-permit2' })).hash);
+  world.state.hype = 10n * E; // over the ceiling now
+  const done = byId(await cycle.resumeUnfinished(), c.id);
+  assert.equal(done.status, 'complete');
+  assert.equal(step(done, 'gas').status, 'ok', 'any live gas row means the leg is being settled, not skipped');
+  assert.equal(world.sent.filter((s) => s.tx.to === A.universalRouter).length, 1);
+  await noOrphans();
+});
+
+test('R2: failed() backstop: a leg error while any of its sends is still held keeps the cycle held, never fails the leg', async () => {
+  let hold = true;
+  const { world, cycle, chain } = setup({ world: { onSend: (rec) => (hold && isApproveFor(A.router)(rec) ? { receipt: false } : null) } });
+  const c = await cycle.run();
+  assert.equal(c.status, 'running');
+  const real = chain.addresses;
+  chain.addresses = async () => { throw new Error('registry read failed'); }; // fails before the approval can be settled
+  const held = byId(await cycle.resumeUnfinished(), c.id);
+  assert.equal(held.status, 'running', 'held, not failed');
+  assert.ok(!held.steps.some((s) => s.name === 'buyback'), 'no failed buyback step');
+  assert.match(held.note, /waiting on a send that may have gone out/);
+  chain.addresses = real;
+  hold = false;
+  world.land((await repo.findSend({ cycleId: c.id, leg: 'buyback', step: 'approve' })).hash);
+  const done = byId(await cycle.resumeUnfinished(), c.id);
+  assert.equal(done.status, 'complete');
+  assert.equal(step(done, 'buyback').status, 'ok');
+  await noOrphans();
+});
+
+test('R2: an orphaned retry send that lands is settled on a tick; the same recovery then records the leg ok without a new send', async () => {
+  let refuse = true; let hold = false;
+  const { world, cycle, chain, config } = setup({ world: { onSend: (rec) => {
+    if (rec.tx.to !== A.router) return null;
+    if (refuse) throw revertWith('TooLittleReceived', [1n, 2n]);
+    return hold ? { receipt: false } : null;
+  } } });
+  const x = await cycle.run();
+  assert.equal(step(x, 'buyback').status, 'failed');
+  refuse = false; hold = true;
+  await assert.rejects(cycle.retryLeg(x.id, 'burn'), /the retry's send may have gone out/);
+  const orphan = await repo.findSend({ cycleId: x.id, leg: 'buyback', step: 'swap#2' });
+  assert.equal(orphan.status, 'sent');
+  assert.match(await holdReason(repo), /a recovery's send may have gone out/);
+  hold = false;
+  world.land(orphan.hash);
+  const stepsBefore = (await repo.getCycleWithSteps(x.id)).steps.length;
+  const scheduler = createRewardScheduler({ config, repo, cycle, chain, getPriceUsd: async () => 1, log: () => {}, warn: () => {} });
+  await scheduler.pollOnce('gauge', { mayFire: false });
+  assert.equal((await repo.findSend({ cycleId: x.id, leg: 'buyback', step: 'swap#2' })).status, 'mined', 'settled on the tick');
+  assert.equal((await repo.getCycleWithSteps(x.id)).steps.length, stepsBefore, 'the tick records nothing else');
+  await noOrphans();
+  const r = await cycle.retryLeg(x.id, 'burn');
+  assert.equal(r.status, 'ok');
+  assert.equal(r.cycle.quote_burned, 200);
+  assert.equal(world.sent.filter((s) => s.tx.to === A.router).length, 1, 'no new send');
+});

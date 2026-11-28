@@ -125,7 +125,11 @@ async function main() {
     scheduler.start();
 
     if (config.tokenAddress) {
-      const resumed = await scheduler.exclusive(() => cycle.resumeUnfinished());
+      const resumed = await scheduler.exclusive(async () => {
+        const out = await cycle.resumeUnfinished();
+        await cycle.settleOrphans(); // a recovery's send left on its way, settled as a resume would
+        return out;
+      });
       if (Array.isArray(resumed) && resumed.length) log(`resumed ${resumed.length} unfinished cycle(s): ${resumed.map((c) => `${c.id} ${c.status}`).join(', ')}`);
       // A held send blocks every new cycle until it settles; say so at start, not only per tick.
       const held = await holdReason(repo);

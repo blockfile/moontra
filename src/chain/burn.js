@@ -3,7 +3,7 @@ const { Interface } = require('ethers');
 const { latestBlock } = require('../montra/call');
 const { buildApprove, buildBuy, buyDirection, quoteExactIn } = require('../montra/trade');
 const { allowance } = require('./balances');
-const { runStep, findLogs, refuseZeroQuote, LegError, ZERO_QUOTE } = require('./steps');
+const { runStep, findLogs, refuseZeroQuote, heldRow, LegError, ZERO_QUOTE } = require('./steps');
 
 const TRANSFER = new Interface(['event Transfer(address indexed from, address indexed to, uint256 value)']);
 
@@ -13,14 +13,18 @@ async function buyAndBurn(ctx, { cycleId, launch, amount, suffix = '' }) {
   const { router, poolManager } = await ctx.addresses();
   const { key, quoteIsCurrency0, token } = launch.moontra;
   const montra = ctx.config.quoteAddress;
-  // Quoted first, so a swap with no price sends nothing, not even its approval.
+  const approveStep = {
+    cycleId, leg: 'buyback', step: `approve${suffix}`, kind: 'approval', cap: 100000n,
+    build: async () => ((await allowance(ctx, montra, router)) >= amount ? null : buildApprove({ token: montra, spender: router })),
+  };
+  // On a resume, an approval already on its way is settled first: a quote that fails or reads 0
+  // must not stop the leg while it is out (it would be left behind as an orphan).
+  let approve = (await heldRow(ctx, approveStep)) ? await runStep(ctx, approveStep) : undefined;
+  // Otherwise quoted first, so a swap with no price sends nothing, not even its approval.
   const zeroForOne = buyDirection(quoteIsCurrency0);
   const expectedOut = await quoteExactIn(ctx.read, router, { key, zeroForOne, amountIn: amount });
   await refuseZeroQuote(ctx, { cycleId, leg: 'buyback', step: `swap${suffix}` }, expectedOut);
-  const approve = await runStep(ctx, {
-    cycleId, leg: 'buyback', step: `approve${suffix}`, kind: 'approval', cap: 100000n,
-    build: async () => ((await allowance(ctx, montra, router)) >= amount ? null : buildApprove({ token: montra, spender: router })),
-  });
+  if (approve === undefined) approve = await runStep(ctx, approveStep);
   const slippageBps = Math.round(ctx.config.slippagePct * 100);
   const minOut = (expectedOut * BigInt(10000 - slippageBps)) / 10000n;
   const { timestamp } = await latestBlock(ctx.read);
