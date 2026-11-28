@@ -3,7 +3,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const OWNED = ['TOKEN_ADDRESS', 'DRY_RUN', 'WALLET_PRIVATE_KEY', 'REWARD_PCT', 'BURN_PCT', 'GAS_PCT', 'SLIPPAGE_PCT',
-  'TRIGGER_MODE', 'DEV_PAYOUT_ADDRESS', 'EXPLORER_TX_BASE', 'CORS_ORIGINS', 'RPC_URL', 'SEND_RPC_URL', 'MONTRA_ADDRESS'];
+  'TRIGGER_MODE', 'DEV_PAYOUT_ADDRESS', 'EXPLORER_TX_BASE', 'CORS_ORIGINS', 'RPC_URL', 'SEND_RPC_URL', 'MONTRA_ADDRESS',
+  'GAS_RESERVE_HYPE', 'CLAIM_EVERY_USD', 'BOT_PORT'];
 function load(env = {}) {
   for (const k of OWNED) delete process.env[k];
   Object.assign(process.env, env);
@@ -67,4 +68,30 @@ test('the wallet is a lazy, non-enumerable getter', () => {
   assert.equal(keyed.walletIsEphemeral, false);
   assert.equal(keyed.wallet.address, '0x70997970C51812dc3A010C7d01b50e0d17dc79C8');
   assert.throws(() => load({ DRY_RUN: 'false', WALLET_PRIVATE_KEY: 'zz' }).wallet, /Could not parse WALLET_PRIVATE_KEY/);
+});
+
+// final fixes I3: a typo refuses to start instead of failing open
+
+test('DRY_RUN accepts only true/false words; a typo refuses to start instead of going LIVE (reviewer probe P4)', () => {
+  assert.throws(() => load({ DRY_RUN: 'ture' }), (err) => { assert.equal(err.message, 'DRY_RUN must be true or false, got "ture"'); return true; });
+  assert.throws(() => load({ DRY_RUN: 'live' }), /DRY_RUN must be true or false/);
+  assert.throws(() => load({ DRY_RUN: '2' }), /DRY_RUN must be true or false/);
+  for (const v of ['1', 'true', 'TRUE', ' yes ', 'On']) assert.equal(load({ DRY_RUN: v }).dryRun, true, v);
+  for (const v of ['0', 'false', 'False', ' no ', 'OFF']) assert.equal(load({ DRY_RUN: v }).dryRun, false, v);
+});
+
+test('blank still means the default for booleans and numbers', () => {
+  const c = load({ DRY_RUN: '', SLIPPAGE_PCT: '  ', GAS_RESERVE_HYPE: '' });
+  assert.equal(c.dryRun, true);
+  assert.equal(c.slippagePct, 5);
+  assert.equal(c.gasReserveHype, 0.01);
+});
+
+test('a number that is not one refuses to start, naming the key (reviewer probe P5)', () => {
+  assert.throws(() => load({ SLIPPAGE_PCT: '0.5%' }), (err) => { assert.equal(err.message, 'SLIPPAGE_PCT is not a number: "0.5%"'); return true; });
+  assert.throws(() => load({ GAS_RESERVE_HYPE: 'abc' }), (err) => { assert.equal(err.message, 'GAS_RESERVE_HYPE is not a number: "abc"'); return true; });
+  assert.throws(() => load({ CLAIM_EVERY_USD: '$25' }), /CLAIM_EVERY_USD is not a number/);
+  assert.throws(() => load({ BOT_PORT: 'Infinity' }), /BOT_PORT is not a number/);
+  assert.equal(load({ SLIPPAGE_PCT: '0.5' }).slippagePct, 0.5);
+  assert.equal(load({ GAS_RESERVE_HYPE: ' 0.02 ' }).gasReserveHype, 0.02);
 });

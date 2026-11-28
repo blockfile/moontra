@@ -178,7 +178,10 @@ buyback/swap#2); run the same recovery again to settle it`).
 
 ## Configuration
 
-`cp .env.example .env`; every key has a default or a comment there. The ones that matter:
+`cp .env.example .env`; every key has a default or a comment there. A blank key takes its default,
+but a key that is set and cannot be read stops the process at start: a switch must be one of
+`1/true/yes/on` or `0/false/no/off` (`DRY_RUN=ture` refuses rather than running live), and a number
+must be a number (`SLIPPAGE_PCT=0.5%` refuses). The ones that matter:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
