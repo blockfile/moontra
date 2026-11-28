@@ -22,7 +22,7 @@
 - Chain: Elysium, chain id `99901`. RPC `https://rpc.montramarkets.xyz`. Montra API `https://api.montramarkets.xyz`. Registry `0xF1E2FA75422F889e565F3142bdbf60B28dce2aa7`. MONTRA `0x063f7cc5339f92a5fd7baf3d22233044fda1f327`. Dead address `0x000000000000000000000000000000000000dEaD`. These three addresses are the only hard-coded contract addresses; every other address comes from the registry at start.
 - Every transaction goes through `createSender` (`src/send/sender.js`): type 2, `maxPriorityFeePerGas: 0n`, an explicit gas limit. Never send through an ethers provider or ethers `Wallet.sendTransaction`.
 - `DRY_RUN` defaults to `true`. Nothing in a test broadcasts.
-- `WALLET_PRIVATE_KEY` is resolved only through the lazy `config.wallet` getter (Task 2), which only `bot.js` and `scripts/recover.js` touch. `server.js` and everything it requires never do.
+- `WALLET_PRIVATE_KEY` is resolved only through the lazy `config.wallet` getter (Task 2), which only `bot.js` touches (`scripts/check.js` may derive an address from the key, never a sender). `server.js` and everything it requires never do. Only the bot process ever sends: recovery runs inside it (`POST /recover`).
 - Split defaults `REWARD_PCT=70`, `BURN_PCT=20`, `GAS_PCT=10`; the dev cut is the remainder. All amounts are BigInt base units (18 decimals for MONTRA and Moontra).
 - The claimed amount comes from the claim's `CreatorFeesClaimed` log, never a balance difference.
 - A public value that cannot be sourced is `null`, never `0`. Dry-run rows are never served publicly.
@@ -2252,8 +2252,12 @@ module.exports = { createCycle };
   `repo.getBurnTotal`, `repo.getBurnPage` (Task 3).
 - Produces:
   - `src/jobs/scheduler.js`: `createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readClaimable, cronLib, log, warn })`
-    → `{ start, stop, pause, resume, triggerNow, pollOnce, getState }`, and the pure
+    → `{ start, stop, pause, resume, triggerNow, pollOnce, getState, exclusive }`, and the pure
     `planTasks`, `shouldFire`, `gaugeThreshold`, `finishedGauge` (ported verbatim).
+    `exclusive(fn)` runs `fn()` under the same run flag as a cycle (so a recovery and a cycle
+    never send from the wallet at once): `{ skipped: true, reason: 'cycle already running' }`
+    while one runs, else `fn`'s result; the flag is released in `finally`. Test it: while a
+    `triggerNow` is in flight, `exclusive` answers skipped; afterwards it runs `fn`.
     `readClaimable(launch) → Promise<bigint>` defaults to `(l) => claimableRaw(chain, l)`;
     `getPriceUsd() → Promise<number|null>` is MONTRA's USD.
     `getState()` → `{ triggerMode, pollSchedule, triggerSchedule, claimEveryUsd, claimEveryTokens, paused, isRunning, lastRunAt, lastResult, lastClaimable, lastPriceUsd, lastClaimableUsd, lastTrigger, startedAt }`.
@@ -2577,7 +2581,14 @@ function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readCl
   const pause = () => { state.paused = true; return getState(); };
   const resume = () => { state.paused = false; return getState(); };
 
-  return { start, stop, pause, resume, triggerNow, pollOnce, getState };
+  // Anything else that sends from the wallet (a leg recovery) runs under the cycle's run flag.
+  async function exclusive(fn) {
+    if (state.isRunning) return { skipped: true, reason: 'cycle already running' };
+    state.isRunning = true;
+    try { return await fn(); } finally { state.isRunning = false; }
+  }
+
+  return { start, stop, pause, resume, triggerNow, pollOnce, getState, exclusive };
 }
 
 module.exports = { createRewardScheduler, planTasks, shouldFire, gaugeThreshold, finishedGauge };
@@ -2786,7 +2797,14 @@ module.exports = { router, buildStats };
     ```
   - `createOperatorRouter({ config, scheduler, cycle, chain, repo, getPriceUsd })` → an Express
     router behind `requireApiKey`: `GET /status`, `POST /run` (the cycle, or `409 {skipped:true, reason}`),
-    `POST /pause`, `POST /resume` (each `200` with `getState()`); unknown → `404 {error:'not found'}`.
+    `POST /pause`, `POST /resume` (each `200` with `getState()`), and `POST /recover` with JSON
+    `{ cycle: <id>, leg: 'reward'|'burn'|'gas'|'dev', confirm: true }`: `400` unless `confirm` is
+    `true` and the fields are valid; otherwise `scheduler.exclusive(() => cycle.retryLeg(cycle, leg))`
+    → `200` with `{ leg, status, cycle }`, `409 {skipped:true, reason}` while a cycle runs, or
+    `422 {error: <retryLeg's message>}` when retryLeg refuses (no failed leg, dry run, short
+    balance, may-have-gone-out). Recovery runs only inside the bot, so one process sends from the
+    wallet; unknown → `404 {error:'not found'}`. Test `POST /recover`: 400 without `confirm`,
+    409 while running, 422 carrying retryLeg's message, 200 passing `cycle` and `leg` through.
   - `bot.js` exports `{ buildApp, main }` and runs `main()` only when `require.main === module`.
 
 - [ ] **Step 1: Write the failing tests** — `src/routes/operator.test.js`: `buildStatus` with every
@@ -2915,9 +2933,12 @@ module.exports = { buildApp, main };
     at all; prints the pool's fee recipient, what is claimable now in MONTRA and USD, and — with
     `--wallet` — whether that address is the recipient. Uses `TOKEN_ADDRESS` when no token is given.
   - `scripts/recover.js` (`node scripts/recover.js --cycle <id> --leg reward|burn|gas|dev [--confirm]`):
-    refuses in dry run; prints the cycle's recorded share for that leg and what the wallet holds;
-    with `--confirm`, connects Mongo, builds the context with `config.wallet`, and runs
-    `cycle.retryLeg(id, leg)`, printing the result. Without `--confirm` it only prints.
+    a thin client of the running bot's operator API, never a second sender: without `--confirm`
+    it reads `GET /status` and prints that cycle's failed legs and the wallet's MONTRA; with
+    `--confirm` it sends `POST /recover { cycle, leg, confirm: true }` to
+    `http://127.0.0.1:${config.botPort}` with `x-api-key: ${config.apiKey}` (when set) and prints
+    the answer. It never touches `config.wallet` and never builds a sender. If the bot is not
+    running it says so and exits 1.
 
 - [ ] **Step 1: Write the failing test** — `scripts/preflight.test.js`, on `montraWorld` with fake
   `fetchQuotePrice`/`fetchTokenCard`:
