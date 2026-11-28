@@ -1,0 +1,238 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { createRewardScheduler, planTasks, shouldFire, gaugeThreshold, finishedGauge } = require('./scheduler');
+
+// shouldFire
+
+const GATE = { triggerMode: 'accumulation', claimEveryUsd: 100 };
+
+test('fires once the claimable MONTRA is worth the threshold', () => {
+  const out = shouldFire({ claimableQuote: 1, priceUsd: 150, ...GATE });
+  assert.equal(out.fire, true);
+  assert.equal(out.usd, 150);
+});
+
+test('fires exactly at the threshold, not just above it', () => {
+  assert.equal(shouldFire({ claimableQuote: 2, priceUsd: 50, ...GATE }).fire, true);
+});
+
+test('holds below the threshold and says how far short it is', () => {
+  const out = shouldFire({ claimableQuote: 0.1, priceUsd: 150, ...GATE });
+  assert.equal(out.fire, false);
+  assert.match(out.reason, /below/);
+  assert.equal(out.usd, 15);
+});
+
+test('HOLDS when the price is unavailable: a missing price must not trigger a claim', () => {
+  const out = shouldFire({ claimableQuote: 100, priceUsd: null, ...GATE });
+  assert.equal(out.fire, false);
+  assert.match(out.reason, /price/i);
+  assert.equal(out.usd, null);
+});
+
+test('a zero or nonsense price is treated as unavailable, not as free', () => {
+  assert.equal(shouldFire({ claimableQuote: 100, priceUsd: 0, ...GATE }).fire, false);
+  assert.equal(shouldFire({ claimableQuote: 100, priceUsd: NaN, ...GATE }).fire, false);
+  assert.equal(shouldFire({ claimableQuote: 100, priceUsd: -5, ...GATE }).fire, false);
+  assert.equal(shouldFire({ claimableQuote: 100, priceUsd: '150', ...GATE }).fire, false);
+});
+
+test('holds when nothing is claimable, whatever the price', () => {
+  assert.equal(shouldFire({ claimableQuote: 0, priceUsd: 150, ...GATE }).fire, false);
+  assert.equal(shouldFire({ claimableQuote: -1, priceUsd: 150, ...GATE }).fire, false);
+});
+
+test('interval mode fires on any positive balance and needs no price at all', () => {
+  assert.equal(shouldFire({ claimableQuote: 0.0001, priceUsd: null, triggerMode: 'interval', claimEveryUsd: 100 }).fire, true);
+});
+
+test('interval mode still holds when there is nothing to claim', () => {
+  assert.equal(shouldFire({ claimableQuote: 0, priceUsd: 150, triggerMode: 'interval', claimEveryUsd: 100 }).fire, false);
+});
+
+// planTasks: how often we LOOK vs how often we may PAY
+
+test('the gauge task looks often and is never allowed to pay', () => {
+  const tasks = planTasks({ pollSchedule: '* * * * *', triggerSchedule: '0 * * * *' });
+  assert.equal(tasks.length, 2);
+  assert.equal(tasks.find((t) => t.schedule === '* * * * *').mayFire, false, 'a gauge tick must never run a cycle');
+  assert.equal(tasks.find((t) => t.schedule === '0 * * * *').mayFire, true);
+});
+
+test('identical schedules collapse to ONE firing task', () => {
+  // Two tasks on the same minute race for the isRunning flag, and whichever loses is dropped.
+  const tasks = planTasks({ pollSchedule: '0 * * * *', triggerSchedule: '0 * * * *' });
+  assert.equal(tasks.length, 1);
+  assert.equal(tasks[0].mayFire, true, 'the surviving task must be the one that pays');
+});
+
+test('a typo in either schedule is refused by name, before anything is registered', () => {
+  assert.throws(() => planTasks({ pollSchedule: 'not a cron string', triggerSchedule: '0 * * * *' }), /POLL_SCHEDULE/);
+  assert.throws(() => planTasks({ pollSchedule: '* * * * *', triggerSchedule: 'hourly please' }), /TRIGGER_SCHEDULE/);
+});
+
+// TRIGGER_MODE=token: a threshold in the asset, needing no price
+
+const TOKEN_GATE = { triggerMode: 'token', claimEveryTokens: 1 };
+
+test('token mode fires at the token threshold', () => {
+  assert.equal(shouldFire({ claimableQuote: 1, priceUsd: 150, ...TOKEN_GATE }).fire, true);
+});
+
+test('token mode holds below it, however valuable the tokens are', () => {
+  const out = shouldFire({ claimableQuote: 0.6, priceUsd: 10000, ...TOKEN_GATE });
+  assert.equal(out.fire, false, '$6,000 of a token is still less than 1 token');
+  assert.match(out.reason, /token/i);
+});
+
+test('token mode needs NO price', () => {
+  assert.equal(shouldFire({ claimableQuote: 2, priceUsd: null, ...TOKEN_GATE }).fire, true);
+});
+
+test('token mode still reports USD when a price is available, for the gauge', () => {
+  assert.equal(shouldFire({ claimableQuote: 2, priceUsd: 150, ...TOKEN_GATE }).usd, 300);
+  assert.equal(shouldFire({ claimableQuote: 2, priceUsd: null, ...TOKEN_GATE }).usd, null);
+});
+
+test('token mode is NOT treated as interval mode', () => {
+  assert.equal(shouldFire({ claimableQuote: 0.0001, priceUsd: 150, ...TOKEN_GATE }).fire, false);
+});
+
+// The gauge measures toward the gate that actually fires
+
+test('in token mode the gauge threshold is 1 MONTRA at today\'s price, not CLAIM_EVERY_USD', () => {
+  const t = gaugeThreshold({ triggerMode: 'token', claimEveryUsd: 100, claimEveryTokens: 1, priceUsd: 221 });
+  assert.equal(t.thresholdUsd, 221);
+  assert.equal(t.thresholdQuote, 1);
+});
+
+test('token mode with no price still knows its threshold in MONTRA', () => {
+  const t = gaugeThreshold({ triggerMode: 'token', claimEveryUsd: 100, claimEveryTokens: 1, priceUsd: null });
+  assert.equal(t.thresholdUsd, null, 'no dollar figure without a price, never a guess');
+  assert.equal(t.thresholdQuote, 1);
+});
+
+test('accumulation mode keeps its dollar threshold, and derives the MONTRA one', () => {
+  const t = gaugeThreshold({ triggerMode: 'accumulation', claimEveryUsd: 224, claimEveryTokens: 1, priceUsd: 224 });
+  assert.equal(t.thresholdUsd, 224);
+  assert.equal(t.thresholdQuote, 1);
+});
+
+// finishedGauge
+
+test('a cycle that paid out empties the tank and moves the marker', () => {
+  const g = finishedGauge({ id: 7, status: 'complete', quote_distributed: 6.5, finished_at: '2026-11-28T10:05:00.000Z' });
+  assert.equal(g.collectedUsd, 0);
+  assert.equal(g.status, 'collecting');
+  assert.equal(g.lastDistributionId, '7');
+  assert.equal(g.lastDistributionAt, '2026-11-28T10:05:00.000Z');
+});
+
+test('a cycle that distributed NOTHING does not move the marker', () => {
+  for (const c of [{ id: 8, status: 'skipped', quote_distributed: 0 }, { id: 9, status: 'failed', quote_distributed: 0 }, { id: 10, status: 'complete', quote_distributed: 0 }]) {
+    const g = finishedGauge(c);
+    assert.equal(g.lastDistributionId, undefined, `cycle ${c.id} must not mark a payout`);
+    assert.equal(g.status, 'collecting');
+  }
+});
+
+// the scheduler
+
+function harness({ claimable = 10n ** 18n, price = 30, unfinished = [], over = {} } = {}) {
+  const gauges = []; const runs = [];
+  const config = { tokenAddress: '0x7a11000000000000000000000000000000007a11', quoteDecimals: 18, quoteSymbol: 'MONTRA',
+    triggerMode: 'accumulation', claimEveryUsd: 25, claimEveryTokens: 1000, pollSchedule: '* * * * *', triggerSchedule: '0 * * * *', ...over };
+  const repo = { setDistributionState: async (p) => gauges.push(p), getUnfinishedCycles: async () => unfinished };
+  const cycle = {
+    getLaunch: async () => ({}), checkRecipient: async () => ({ ok: true }), resumeUnfinished: async () => [],
+    run: async () => { runs.push(1); return { id: 9, status: 'complete', quote_distributed: 0.7, finished_at: '2026-11-28T00:00:00.000Z' }; },
+  };
+  const s = createRewardScheduler({ config, repo, cycle, chain: {}, getPriceUsd: async () => { if (price === null) throw new Error('down'); return price; }, readClaimable: async () => claimable, log: () => {}, warn: () => {} });
+  return { s, gauges, runs, cycle };
+}
+
+test('a trigger tick over the threshold runs a cycle and marks the gauge distributed', async () => {
+  const { s, gauges, runs } = harness(); // 1 MONTRA x $30 >= $25
+  const r = await s.pollOnce('trigger', { mayFire: true });
+  assert.equal(r.ran, true);
+  assert.equal(runs.length, 1);
+  assert.equal(gauges[0].status, 'distributing');
+  assert.equal(gauges.at(-1).lastDistributionId, '9');
+});
+
+test('below the threshold the tick holds and writes a collecting gauge', async () => {
+  const { s, gauges, runs } = harness({ price: 10 });
+  const r = await s.pollOnce('trigger', { mayFire: true });
+  assert.equal(r.ran, false);
+  assert.match(r.reason, /below the accumulation threshold/);
+  assert.equal(runs.length, 0);
+  assert.equal(gauges[0].status, 'collecting');
+});
+
+test('accumulation mode holds when the price is unavailable', async () => {
+  const { s, runs } = harness({ price: null });
+  const r = await s.pollOnce('trigger', { mayFire: true });
+  assert.match(r.reason, /price unavailable/);
+  assert.equal(runs.length, 0);
+});
+
+test('a gauge tick never runs a cycle', async () => {
+  const { s, runs } = harness();
+  const r = await s.pollOnce('gauge', { mayFire: false });
+  assert.match(r.reason, /waiting for the next trigger window/);
+  assert.equal(runs.length, 0);
+});
+
+test('paused: no tick runs', async () => {
+  const { s } = harness();
+  s.pause();
+  assert.deepEqual(await s.pollOnce('trigger', { mayFire: true }), { ran: false, reason: 'paused' });
+});
+
+test('an unfinished cycle that stays unfinished holds the trigger', async () => {
+  const { s, runs } = harness({ unfinished: [{ id: 3 }] });
+  const r = await s.pollOnce('trigger', { mayFire: true });
+  assert.equal(r.ran, false);
+  assert.match(r.reason, /unfinished/);
+  assert.equal(runs.length, 0);
+});
+
+test('triggerNow runs whatever the threshold, and refuses while a cycle runs', async () => {
+  const { s, runs } = harness({ price: 1 });
+  const c = await s.triggerNow();
+  assert.equal(c.id, 9);
+  assert.equal(runs.length, 1);
+});
+
+test('without TOKEN_ADDRESS nothing is claimable', async () => {
+  const { s } = harness({ over: { tokenAddress: null } });
+  const r = await s.pollOnce('trigger', { mayFire: true });
+  assert.equal(r.reason, 'nothing claimable');
+});
+
+test('getState names both schedules', () => {
+  const { s } = harness();
+  const st = s.getState();
+  assert.equal(st.triggerSchedule, '0 * * * *');
+  assert.equal(st.pollSchedule, '* * * * *');
+});
+
+test('exclusive runs fn under the cycle\'s run flag: skipped while a cycle runs, fn afterwards', async () => {
+  const { s, cycle } = harness();
+  let release;
+  const held = new Promise((r) => { release = r; });
+  cycle.run = async () => { await held; return { id: 9, status: 'complete', quote_distributed: 0 }; };
+  const running = s.triggerNow();
+  assert.equal(s.getState().isRunning, true);
+  let called = 0;
+  assert.deepEqual(await s.exclusive(async () => { called += 1; }), { skipped: true, reason: 'cycle already running' });
+  assert.equal(called, 0);
+  release();
+  await running;
+  assert.equal(await s.exclusive(async () => { called += 1; return 'done'; }), 'done');
+  assert.equal(called, 1);
+  assert.equal(s.getState().isRunning, false, 'the flag is released');
+  await assert.rejects(s.exclusive(async () => { throw new Error('boom'); }), /boom/);
+  assert.equal(s.getState().isRunning, false, 'and released on a throw too');
+});

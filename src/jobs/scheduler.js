@@ -1,0 +1,248 @@
+'use strict';
+
+// Decides when a cycle runs: the gauge is polled every POLL_SCHEDULE, and a cycle
+// may only start on TRIGGER_SCHEDULE.
+//
+// The gate is USD-denominated by default: CLAIM_EVERY_USD is the number an
+// operator actually thinks in ("claim once there's $25 there").
+
+const cron = require('node-cron');
+const { formatUnits } = require('ethers');
+const { claimableRaw } = require('../chain/launch');
+
+/**
+ * Pure: should this tick run a cycle?
+ *
+ * If the price is unavailable the answer is NO. Firing blind would empty the
+ * escrow at an unknown value and pay gas to do it; holding costs nothing,
+ * because unclaimed fees are not lost — they keep accruing and the next tick
+ * tries again. Interval mode skips the price entirely, since it has no
+ * threshold to compare against.
+ *
+ * TOKEN mode gates on the asset itself instead, and therefore needs no price at
+ * all. That is its advantage, not a simplification: the hold above costs a whole
+ * trigger interval every time the price source is unavailable, and 1 token is 1 token
+ * whether or not anything can say what it is worth. Not the default here — this
+ * launch gates in USD; a deployment can opt in with TRIGGER_MODE=token.
+ *
+ * @param {{claimableQuote:number, priceUsd:number|null, triggerMode:string,
+ *           claimEveryUsd:number, claimEveryTokens:number, symbol:string}} args
+ * @returns {{fire: boolean, reason: string, usd: number|null}}
+ */
+function shouldFire({ claimableQuote, priceUsd, triggerMode, claimEveryUsd, claimEveryTokens, symbol = 'tokens' }) {
+  if (!(claimableQuote > 0)) return { fire: false, reason: 'nothing claimable', usd: null };
+
+  const priced = typeof priceUsd === 'number' && Number.isFinite(priceUsd) && priceUsd > 0;
+  // Computed in every mode because the site's gauge draws a dollar figure — but
+  // only `accumulation` lets it decide anything.
+  const opportunisticUsd = priced ? claimableQuote * priceUsd : null;
+
+  if (triggerMode === 'token') {
+    if (claimableQuote < claimEveryTokens) {
+      return {
+        fire: false,
+        reason: `below the token threshold (${claimableQuote} < ${claimEveryTokens} ${symbol})`,
+        usd: opportunisticUsd,
+      };
+    }
+    return {
+      fire: true,
+      reason: `token threshold met (${claimableQuote} >= ${claimEveryTokens} ${symbol})`,
+      usd: opportunisticUsd,
+    };
+  }
+
+  if (triggerMode !== 'accumulation') {
+    return { fire: true, reason: 'interval mode — firing on whatever has accrued', usd: null };
+  }
+
+  if (!priced) {
+    return { fire: false, reason: `${symbol} price unavailable — holding rather than claiming blind`, usd: null };
+  }
+
+  const usd = opportunisticUsd;
+  if (usd < claimEveryUsd) {
+    return { fire: false, reason: `below the accumulation threshold ($${usd.toFixed(2)} < $${claimEveryUsd})`, usd };
+  }
+  return { fire: true, reason: `threshold met ($${usd.toFixed(2)} >= $${claimEveryUsd})`, usd };
+}
+
+/**
+ * Pure: the threshold the gauge should draw, in the unit of the gate that fires.
+ *
+ * Token mode fires on a quote-token AMOUNT (1 MONTRA), so the gauge's dollar
+ * threshold is that amount at today's price — not CLAIM_EVERY_USD, which token
+ * mode never reads. Recording CLAIM_EVERY_USD there drew a bar that filled at
+ * $100 while the bot kept waiting for 1 MONTRA (about $220): "full" long before any
+ * payout could happen. Both units are recorded so a page can draw either.
+ *
+ * @returns {{thresholdUsd: number|null, thresholdQuote: number|null}}
+ */
+function gaugeThreshold({ triggerMode, claimEveryUsd, claimEveryTokens, priceUsd }) {
+  const priced = typeof priceUsd === 'number' && Number.isFinite(priceUsd) && priceUsd > 0;
+  if (triggerMode === 'token') {
+    return { thresholdUsd: priced ? claimEveryTokens * priceUsd : null, thresholdQuote: claimEveryTokens };
+  }
+  return { thresholdUsd: claimEveryUsd, thresholdQuote: priced ? claimEveryUsd / priceUsd : null };
+}
+
+/**
+ * Pure: the cron tasks to register, given the two schedules.
+ *
+ * Normally two — a frequent gauge task that may never pay, and a rare trigger
+ * task that may. When the two schedules are IDENTICAL that becomes one task,
+ * because two tasks firing in the same second race for the `isRunning` flag and
+ * whichever loses is dropped: half the trigger ticks would silently vanish and
+ * the bot would look like it randomly skipped an hour. An operator who wants
+ * "just check hourly" sets both keys to the same string, so this is the likely
+ * mistake rather than a theoretical one.
+ *
+ * Throws on a cron string that is not one, naming the key at fault — there are
+ * two of them now, and "Invalid schedule" would leave an operator guessing.
+ * Refusing here means nothing is registered: a half-started bot, with the gauge
+ * ticking and the trigger silently absent, fills forever and never pays out.
+ *
+ * @param {{pollSchedule: string, triggerSchedule: string}} schedules
+ * @returns {{schedule: string, key: string, trigger: string, mayFire: boolean}[]}
+ */
+function planTasks({ pollSchedule, triggerSchedule }) {
+  const tasks =
+    pollSchedule === triggerSchedule
+      ? [{ schedule: pollSchedule, key: 'POLL_SCHEDULE', trigger: 'poll', mayFire: true }]
+      : [
+          { schedule: pollSchedule, key: 'POLL_SCHEDULE', trigger: 'gauge', mayFire: false },
+          { schedule: triggerSchedule, key: 'TRIGGER_SCHEDULE', trigger: 'trigger', mayFire: true },
+        ];
+  for (const t of tasks) {
+    if (!cron.validate(t.schedule)) throw new Error(`Invalid ${t.key}: ${t.schedule}`);
+  }
+  return tasks;
+}
+
+/**
+ * Pure: the gauge after a cycle finishes. The tank is empty again, and the
+ * marker moves so the site knows a payout landed and resets its animation —
+ * but ONLY for a cycle that actually distributed. A cycle that claimed nothing
+ * must not look like a distribution.
+ */
+function finishedGauge(cycle) {
+  const paid = cycle && cycle.status === 'complete' && (cycle.quote_distributed || 0) > 0;
+  return {
+    collectedQuote: 0,
+    collectedUsd: 0,
+    status: 'collecting',
+    ...(paid
+      ? { lastDistributionId: String(cycle.id), lastDistributionAt: cycle.finished_at }
+      : {}),
+  };
+}
+
+
+function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readClaimable, cronLib = cron, log = (m) => console.log(`[moontra-bot] ${m}`), warn = (m) => console.warn(`[moontra-bot] ${m}`) }) {
+  const readRaw = readClaimable || ((launch) => claimableRaw(chain, launch));
+  const state = { tasks: [], paused: false, isRunning: false, lastRunAt: null, lastResult: null, lastClaimable: null, lastPriceUsd: null, lastClaimableUsd: null, lastTrigger: null, startedAt: null };
+
+  async function getClaimable() {
+    if (!config.tokenAddress) return 0;
+    const launch = await cycle.getLaunch();
+    const fee = await cycle.checkRecipient();
+    if (!fee.ok) warn(`Moontra's creator fees go to ${fee.actual}, not this wallet ${fee.expected}`);
+    return Number(formatUnits(await readRaw(launch), config.quoteDecimals));
+  }
+
+  async function recordGauge(patch) {
+    try { await repo.setDistributionState(patch); } catch (err) { warn(`gauge write failed: ${err.message}`); }
+  }
+
+  // An unfinished cycle is settled and resumed first; a new one never starts beside it.
+  async function runGuarded() {
+    await cycle.resumeUnfinished();
+    if ((await repo.getUnfinishedCycles()).length) return { held: true, reason: 'an earlier cycle is unfinished — waiting for a send that may have gone out to settle' };
+    const c = await cycle.run();
+    state.lastResult = { id: c.id, status: c.status };
+    await recordGauge(finishedGauge(c));
+    return { cycle: c };
+  }
+
+  async function pollOnce(trigger, { mayFire = true } = {}) {
+    if (state.paused) return { ran: false, reason: 'paused' };
+    if (mayFire && state.isRunning) { log(`${trigger} tick skipped — a cycle is already running`); return { ran: false, reason: 'cycle already running' }; }
+    if (mayFire) state.isRunning = true;
+    try {
+      const claimable = await getClaimable();
+      state.lastClaimable = claimable;
+      let priceUsd = null;
+      try { priceUsd = await getPriceUsd(); } catch (err) { warn(`${config.quoteSymbol} price unavailable: ${err.message}`); }
+      state.lastPriceUsd = priceUsd;
+      const gate = shouldFire({ claimableQuote: claimable, priceUsd, triggerMode: config.triggerMode, claimEveryUsd: config.claimEveryUsd, claimEveryTokens: config.claimEveryTokens, symbol: config.quoteSymbol });
+      state.lastClaimableUsd = gate.usd;
+      const priced = typeof priceUsd === 'number' && Number.isFinite(priceUsd) && priceUsd > 0;
+      const t = gaugeThreshold({ triggerMode: config.triggerMode, claimEveryUsd: config.claimEveryUsd, claimEveryTokens: config.claimEveryTokens, priceUsd });
+      await recordGauge({
+        collectedQuote: claimable, collectedUsd: priced ? claimable * priceUsd : gate.usd, priceUsd,
+        thresholdUsd: t.thresholdUsd, thresholdQuote: t.thresholdQuote, triggerMode: config.triggerMode,
+        status: gate.fire && mayFire ? 'distributing' : 'collecting',
+      });
+      if (mayFire) state.lastTrigger = { at: new Date().toISOString(), fired: gate.fire, reason: gate.reason, usd: gate.usd };
+      if (!gate.fire) {
+        if (mayFire) log(`trigger tick held — ${gate.reason}`);
+        return { ran: false, claimable, usd: gate.usd, reason: gate.reason };
+      }
+      if (!mayFire) return { ran: false, claimable, usd: gate.usd, reason: `${gate.reason} — waiting for the next trigger window` };
+      state.lastRunAt = new Date().toISOString();
+      const r = await runGuarded();
+      if (r.held) { await recordGauge({ status: 'collecting' }); return { ran: false, claimable, usd: gate.usd, reason: r.reason }; }
+      return { ran: true, claimable, usd: gate.usd, cycle: r.cycle };
+    } finally {
+      if (mayFire) state.isRunning = false;
+    }
+  }
+
+  // POST /run: no gate and no pause check, as in artificialneko-api.
+  async function triggerNow() {
+    if (state.isRunning) return { skipped: true, reason: 'cycle already running' };
+    state.isRunning = true;
+    try {
+      state.lastRunAt = new Date().toISOString();
+      await recordGauge({ status: 'distributing' });
+      const r = await runGuarded();
+      if (r.held) { await recordGauge({ status: 'collecting' }); return { skipped: true, reason: r.reason }; }
+      return r.cycle;
+    } finally {
+      state.isRunning = false;
+    }
+  }
+
+  function getState() {
+    return {
+      triggerMode: config.triggerMode, pollSchedule: config.pollSchedule, triggerSchedule: config.triggerSchedule,
+      claimEveryUsd: config.claimEveryUsd, claimEveryTokens: config.claimEveryTokens,
+      paused: state.paused, isRunning: state.isRunning, lastRunAt: state.lastRunAt, lastResult: state.lastResult,
+      lastClaimable: state.lastClaimable, lastPriceUsd: state.lastPriceUsd, lastClaimableUsd: state.lastClaimableUsd,
+      lastTrigger: state.lastTrigger, startedAt: state.startedAt,
+    };
+  }
+
+  function start() {
+    if (state.tasks.length) return getState();
+    const plan = planTasks({ pollSchedule: config.pollSchedule, triggerSchedule: config.triggerSchedule });
+    state.startedAt = new Date().toISOString();
+    state.tasks = plan.map((t) => cronLib.schedule(t.schedule, () => pollOnce(t.trigger, { mayFire: t.mayFire }).catch((err) => warn(`tick failed: ${err.message}`))));
+    log(`scheduler started: ${config.triggerMode} mode, poll ${config.pollSchedule}, trigger ${config.triggerSchedule}`);
+    return getState();
+  }
+  function stop() { for (const t of state.tasks) t.stop(); state.tasks = []; }
+  const pause = () => { state.paused = true; return getState(); };
+  const resume = () => { state.paused = false; return getState(); };
+
+  // Anything else that sends from the wallet (a leg recovery) runs under the cycle's run flag.
+  async function exclusive(fn) {
+    if (state.isRunning) return { skipped: true, reason: 'cycle already running' };
+    state.isRunning = true;
+    try { return await fn(); } finally { state.isRunning = false; }
+  }
+
+  return { start, stop, pause, resume, triggerNow, pollOnce, getState, exclusive };
+}
+
+module.exports = { createRewardScheduler, planTasks, shouldFire, gaugeThreshold, finishedGauge };
