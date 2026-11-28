@@ -10,10 +10,10 @@ const PERMIT_FOR_SEC = 30 * 24 * 3600; // a month; renewed when under a day rema
 const RENEW_UNDER_SEC = 24 * 3600;
 
 // The gas share: MONTRA sold for HYPE that stays in the wallet to pay the bot's own gas.
-async function sellForGas(ctx, { cycleId, launch, amount, suffix = '' }) {
+async function sellForGas(ctx, { cycleId, launch, amount, suffix = '', ignoreCeiling = false }) {
   const { config } = ctx;
   const hype = await hypeBalance(ctx);
-  if (config.gasCeilingHype > 0 && hype >= parseEther(String(config.gasCeilingHype))) {
+  if (!ignoreCeiling && config.gasCeilingHype > 0 && hype >= parseEther(String(config.gasCeilingHype))) {
     return { skipped: true, reason: `the wallet already holds ${config.gasCeilingHype} HYPE or more (GAS_CEILING_HYPE)`, hype };
   }
   const { permit2, universalRouter, quoter } = await ctx.addresses();

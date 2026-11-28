@@ -5,6 +5,10 @@ const { Wallet } = require('ethers');
 const { startMongo } = require('../../test/helpers/mongo');
 const { A, TEST_KEY, montraWorld, testConfig, testContext } = require('../../test/helpers/montra');
 const { RpcError } = require('../rpc/client');
+const { ALL_ERRORS, ROUTER } = require('../montra/abi');
+const { createChainContext } = require('../chain/context');
+const { overlayRpc } = require('../../test/helpers/fakeRpc');
+const { fakeClock } = require('../../test/helpers/clock');
 
 const wallet = new Wallet(TEST_KEY);
 const E = 10n ** 18n;
@@ -93,12 +97,127 @@ test('a failed burn leaves its share in the wallet; gas and dev still run; the c
   assert.ok((await repo.getFailedLegs()).some((s) => s.cycle_id === c.id && s.name === 'buyback'));
 });
 
-test('a failed holders\' leg fails the cycle, and the other legs still run', async () => {
-  const { cycle } = setup({ world: { onSend: (rec) => { if (rec.tx.to === A.moontra) throw new RpcError({ code: 3, message: 'execution reverted', data: require('../montra/abi').ALL_ERRORS.encodeErrorResult('ZeroAddress', []) }); } } });
+const isTransfer = (rec) => rec.tx.to === A.montra && rec.tx.data.startsWith('0xa9059cbb');
+const revertWith = (name, args = []) => new RpcError({ code: 3, message: 'execution reverted', data: ALL_ERRORS.encodeErrorResult(name, args) });
+const byId = (list, id) => list.find((c) => c.id === id);
+
+// A second process on the same world, with its own read path (so a read can be made to fail).
+function setupWith({ world, cfg = {}, handlers = {} }) {
+  const config = testConfig(cfg);
+  const clock = fakeClock();
+  const chain = createChainContext({ config, wallet, repo, read: overlayRpc(world.rpc, handlers), sendRpc: world.rpc, sleep: clock.sleep, now: clock.now });
+  return { chain, cycle: createCycle({ config, repo, chain, log: () => {}, warn: () => {} }) };
+}
+
+test('reward transfer mined, distribute refused: the holders\' share is in the token, parked, never re-sent', async () => {
+  const { world, cycle } = setup({ world: { onSend: (rec) => { if (rec.tx.to === A.moontra) throw revertWith('ZeroAddress'); } } });
+  const c = await cycle.run();
+  assert.equal(c.status, 'complete');
+  const r = step(c, 'reward');
+  assert.equal(r.status, 'ok');
+  assert.equal(r.detail.parked, true);
+  assert.equal(r.detail.receivedRaw, null);
+  assert.match(r.detail.distributeError, /./);
+  const transfer = await repo.findSend({ cycleId: c.id, leg: 'reward', step: 'transfer' });
+  assert.equal(transfer.status, 'mined');
+  assert.equal(r.detail.transferSignature, transfer.hash);
+  assert.ok((await repo.getDistributionPage(50)).rows.some((d) => d.cycle_id === c.id && d.signature === transfer.hash));
+  assert.equal(c.quote_distributed, 700);
+  await assert.rejects(cycle.retryLeg(c.id, 'reward'), /no failed reward/);
+  assert.equal(world.sent.filter((x) => isTransfer(x) && x.tx.data.includes(A.moontra.slice(2).toLowerCase())).length, 1);
+});
+
+test('reward transfer refused: the leg and cycle fail, and retryLeg pays holders once, clearing the error', async () => {
+  let refuse = true;
+  const { world, cycle } = setup({ world: { onSend: (rec) => { if (refuse && isTransfer(rec)) throw revertWith('ZeroAddress'); } } });
   const c = await cycle.run();
   assert.equal(c.status, 'failed');
-  assert.match(c.error, /holders/);
-  assert.equal(step(c, 'buyback').status, 'ok');
+  assert.equal(step(c, 'reward').status, 'failed');
+  refuse = false;
+  const r = await cycle.retryLeg(c.id, 'reward');
+  assert.equal(r.status, 'ok');
+  assert.equal(r.cycle.status, 'complete');
+  assert.equal(r.cycle.error, null);
+  assert.equal(r.cycle.quote_distributed, 700);
+  assert.equal((await repo.findSend({ cycleId: c.id, leg: 'reward', step: 'transfer#2' })).status, 'mined');
+  assert.equal((await repo.findSend({ cycleId: c.id, leg: 'reward', step: 'distribute#2' })).status, 'mined');
+  assert.equal(world.state.toToken, 0n);
+});
+
+test('a held burn swap is settled on resume, never failed by a flaky read and never re-sent', async () => {
+  let hold = true; let flaky = false;
+  const { world, cycle } = setup({ world: {
+    onSend: (rec) => (hold && rec.tx.to === A.router ? { receipt: false } : null),
+    contracts: { [A.router]: { iface: ROUTER, fns: { quoteExactIn: ([, , amountIn]) => { if (flaky) throw new Error('fetch failed'); return [BigInt(amountIn) * 3n]; } } } },
+  } });
+  const c1 = await cycle.run();
+  assert.equal(c1.status, 'running');
+  hold = false;
+  world.land(world.sent.find((s) => s.tx.to === A.router).hash);
+  flaky = true;
+  const c2 = byId(await cycle.resumeUnfinished(), c1.id);
+  assert.equal(c2.status, 'running');
+  assert.ok(!c2.steps.some((s) => s.name === 'buyback' && s.status === 'failed'));
+  flaky = false;
+  const c3 = byId(await cycle.resumeUnfinished(), c1.id);
+  assert.equal(c3.status, 'complete');
+  assert.equal(step(c3, 'buyback').status, 'ok');
+  assert.equal(world.sent.filter((s) => s.tx.to === A.router).length, 1);
+});
+
+test('a restart after the claim whose reads fail leaves the cycle running, and a working process finishes it', async () => {
+  let hold = true;
+  const { world, cycle } = setup({ world: { onSend: (rec) => (hold && rec.tx.to === A.moontra ? { receipt: false } : null) } });
+  const c1 = await cycle.run();
+  assert.equal(c1.status, 'running');
+  hold = false;
+  world.land(world.sent.find((s) => s.tx.to === A.moontra).hash);
+  const lens = A.lens.toLowerCase();
+  const broken = setupWith({ world, handlers: { eth_call: (params, next) => { if (String(params[0].to).toLowerCase() === lens) throw new Error('fetch failed'); return next(); } } });
+  const c2 = byId(await broken.cycle.resumeUnfinished(), c1.id);
+  assert.equal(c2.status, 'running');
+  assert.ok(c2.steps.some((s) => s.name === 'error'));
+  assert.match(c2.note, /stopped after the claim/);
+  const working = setupWith({ world });
+  const c3 = byId(await working.cycle.resumeUnfinished(), c1.id);
+  assert.equal(c3.status, 'complete');
+  assert.equal(world.sent.filter((s) => s.tx.to === A.hook).length, 1);
+});
+
+test('a gas swap held across a restart is settled, not skipped, when the ceiling is reached meanwhile', async () => {
+  let hold = true;
+  const { world, cycle } = setup({ cfg: { gasCeilingHype: 5 }, world: { onSend: (rec) => (hold && rec.tx.to === A.universalRouter ? { receipt: false } : null) } });
+  const c1 = await cycle.run();
+  assert.equal(c1.status, 'running');
+  hold = false;
+  world.land(world.sent.find((s) => s.tx.to === A.universalRouter).hash);
+  world.state.hype = 10n * E; // over the configured ceiling now
+  const c2 = byId(await cycle.resumeUnfinished(), c1.id);
+  assert.equal(c2.status, 'complete');
+  assert.equal(step(c2, 'gas').status, 'ok');
+  assert.equal(world.sent.filter((s) => s.tx.to === A.universalRouter).length, 1);
+});
+
+test('retryLeg is refused in a dry-run process', async () => {
+  const { cycle } = setup({ world: { onSend: (rec) => { if (rec.tx.to === A.router) throw revertWith('TooLittleReceived', [1n, 2n]); } } });
+  const c = await cycle.run();
+  assert.equal(step(c, 'buyback').status, 'failed');
+  const dry = setup({ cfg: { dryRun: true } });
+  await assert.rejects(dry.cycle.retryLeg(c.id, 'burn'), /DRY_RUN=false/);
+});
+
+test('a live burn whose receipt has no Transfer to the dead address records no tokens bought', async () => {
+  const world = montraWorld({ wallet: wallet.address, claimable: 1000n * E });
+  world.setBalance(A.montra, wallet.address, 0n);
+  const strip = { eth_getTransactionReceipt: async (p, next) => { const r = await next(); return r && { ...r, logs: r.logs.filter((l) => l.address.toLowerCase() !== A.moontra.toLowerCase()) }; } };
+  const { cycle } = setupWith({ world, handlers: strip });
+  const c = await cycle.run();
+  assert.equal(c.status, 'complete');
+  const b = step(c, 'buyback');
+  assert.equal(b.status, 'ok');
+  assert.equal(b.detail.tokensBought, null);
+  assert.equal(b.detail.boughtRaw, null);
+  assert.equal(b.detail.boughtFromLog, false);
 });
 
 test('a send that may have gone out leaves the cycle unfinished; resuming settles it without resending', async () => {

@@ -40,11 +40,33 @@ function createCycle({ config, repo, chain, log = (m) => console.log(`[moontra-b
     return feeCheck;
   }
 
-  async function failed(id, name, base, err) {
+  // The send row that moved (or may have moved) money for a leg, if any. A refused or dry row moved nothing.
+  const MONEY_STEP = { reward: 'transfer', buyback: 'swap', gas: 'swap', dev: 'transfer' };
+  async function moneyRow(id, name, suffix = '') {
+    const row = await repo.findSend({ cycleId: id, leg: name, step: `${MONEY_STEP[name]}${suffix}` });
+    return row && !row.dry_run && row.status !== 'refused' ? row : null;
+  }
+
+  // A leg threw something that is not "a send may have gone out". The error type is no proof of
+  // whether money moved, so the ledger's send row decides.
+  async function failed(id, name, base, err, suffix = '') {
     if (err && err.maybeSent) throw err;
-    await repo.addStep({ cycleId: id, name, status: 'failed', detail: { ...base, error: err.message } });
-    warn(`cycle ${id}: ${name} failed: ${err.message}`);
-    return { status: 'failed', error: err.message };
+    const row = await moneyRow(id, name, suffix);
+    // No row, or a reverted one: nothing moved.
+    if (!row || row.status === 'reverted') {
+      await repo.addStep({ cycleId: id, name, status: 'failed', detail: { ...base, error: err.message } });
+      warn(`cycle ${id}: ${name} failed: ${err.message}`);
+      return { status: 'failed', error: err.message };
+    }
+    if (name === 'reward' && row.status === 'mined') {
+      // The holders' share is in the token; the next distribute() streams it.
+      await repo.addDistribution({ cycleId: id, token: (await getLaunch()).moontra.token, rewardToken: config.quoteAddress, amountRaw: base.amountRaw, amountUi: base.amount, transferSignature: row.hash, signature: row.hash, receivedRaw: null, parked: true });
+      await repo.addStep({ cycleId: id, name, status: 'ok', signature: row.hash, detail: { ...base, transferSignature: row.hash, receivedRaw: null, parked: true, periodFinish: null, distributeError: err.message } });
+      warn(`cycle ${id}: reward transferred but distribute failed (${err.message}); parked for the next distribute()`);
+      return { status: 'ok' };
+    }
+    err.maybeSent = true;
+    throw err;
   }
 
   async function rewardLeg(id, l, amount, suffix = '') {
@@ -53,17 +75,18 @@ function createCycle({ config, repo, chain, log = (m) => console.log(`[moontra-b
       return { status: 'skipped' };
     }
     const base = { amount: ui(amount), amountRaw: String(amount) };
+    let r;
     try {
-      const r = await payHolders(chain, { cycleId: id, launch: l, amount, suffix });
-      const signature = ledgerSignature(r.distribute);
-      const transferSignature = ledgerSignature(r.transfer);
-      const receivedRaw = r.received === null ? null : String(r.received);
-      await repo.addDistribution({ cycleId: id, token: l.moontra.token, rewardToken: config.quoteAddress, amountRaw: String(amount), amountUi: ui(amount), transferSignature, signature, receivedRaw, parked: r.parked });
-      await repo.addStep({ cycleId: id, name: 'reward', status: 'ok', signature, detail: { ...base, transferSignature, receivedRaw, parked: r.parked, periodFinish: r.periodFinish } });
-      return { status: 'ok' };
+      r = await payHolders(chain, { cycleId: id, launch: l, amount, suffix });
     } catch (err) {
-      return failed(id, 'reward', base, err);
+      return failed(id, 'reward', base, err, suffix);
     }
+    const signature = ledgerSignature(r.distribute);
+    const transferSignature = ledgerSignature(r.transfer);
+    const receivedRaw = r.received === null ? null : String(r.received);
+    await repo.addDistribution({ cycleId: id, token: l.moontra.token, rewardToken: config.quoteAddress, amountRaw: String(amount), amountUi: ui(amount), transferSignature, signature, receivedRaw, parked: r.parked });
+    await repo.addStep({ cycleId: id, name: 'reward', status: 'ok', signature, detail: { ...base, transferSignature, receivedRaw, parked: r.parked, periodFinish: r.periodFinish } });
+    return { status: 'ok' };
   }
 
   async function burnLeg(id, l, amount, suffix = '') {
@@ -72,17 +95,19 @@ function createCycle({ config, repo, chain, log = (m) => console.log(`[moontra-b
       return { status: 'skipped' };
     }
     const base = { quoteSpent: ui(amount), quoteSpentRaw: String(amount) };
+    let r;
     try {
-      const r = await buyAndBurn(chain, { cycleId: id, launch: l, amount, suffix });
-      const bought = r.bought === null ? r.expectedOut : r.bought; // dry run: the quote stands in
-      await repo.addStep({ cycleId: id, name: 'buyback', status: 'ok', signature: ledgerSignature(r.swap), detail: {
-        ...base, tokensBought: uiToken(bought), boughtRaw: String(bought), boughtFromLog: r.bought !== null, bought: true, burned: true,
-        expectedOutRaw: String(r.expectedOut), minOutRaw: String(r.minOut), approveSignature: ledgerSignature(r.approve),
-      } });
-      return { status: 'ok' };
+      r = await buyAndBurn(chain, { cycleId: id, launch: l, amount, suffix });
     } catch (err) {
-      return failed(id, 'buyback', base, err);
+      return failed(id, 'buyback', base, err, suffix);
     }
+    // No Transfer log: a dry run's quote stands in; a live figure we could not source stays null.
+    const bought = r.bought !== null ? r.bought : (chain.dryRun ? r.expectedOut : null);
+    await repo.addStep({ cycleId: id, name: 'buyback', status: 'ok', signature: ledgerSignature(r.swap), detail: {
+      ...base, tokensBought: bought === null ? null : uiToken(bought), boughtRaw: bought === null ? null : String(bought), boughtFromLog: r.bought !== null, bought: true, burned: true,
+      expectedOutRaw: String(r.expectedOut), minOutRaw: String(r.minOut), approveSignature: ledgerSignature(r.approve),
+    } });
+    return { status: 'ok' };
   }
 
   async function gasLeg(id, l, amount, suffix = '') {
@@ -91,32 +116,35 @@ function createCycle({ config, repo, chain, log = (m) => console.log(`[moontra-b
       return { status: 'skipped' };
     }
     const base = { quoteSpent: ui(amount), quoteSpentRaw: String(amount) };
+    let r;
     try {
-      const r = await sellForGas(chain, { cycleId: id, launch: l, amount, suffix });
-      if (r.skipped) {
-        await repo.addStep({ cycleId: id, name: 'gas', status: 'skipped', detail: { reason: r.reason, quoteSpent: 0 } });
-        return { status: 'skipped' };
-      }
-      await repo.addStep({ cycleId: id, name: 'gas', status: 'ok', signature: ledgerSignature(r.swap), detail: { ...base, expectedHypeRaw: String(r.expectedOut), minHypeRaw: String(r.minOut) } });
-      return { status: 'ok' };
+      // A swap already in the ledger is being settled, never skipped for a ceiling reached since.
+      r = await sellForGas(chain, { cycleId: id, launch: l, amount, suffix, ignoreCeiling: Boolean(await moneyRow(id, 'gas', suffix)) });
     } catch (err) {
-      return failed(id, 'gas', base, err);
+      return failed(id, 'gas', base, err, suffix);
     }
+    if (r.skipped) {
+      await repo.addStep({ cycleId: id, name: 'gas', status: 'skipped', detail: { reason: r.reason, quoteSpent: 0 } });
+      return { status: 'skipped' };
+    }
+    await repo.addStep({ cycleId: id, name: 'gas', status: 'ok', signature: ledgerSignature(r.swap), detail: { ...base, expectedHypeRaw: String(r.expectedOut), minHypeRaw: String(r.minOut) } });
+    return { status: 'ok' };
   }
 
   async function devLeg(id, l, amount, suffix = '') {
     const base = { amount: ui(amount), amountRaw: String(amount) };
+    let r;
     try {
-      const r = await payDev(chain, { cycleId: id, amount, to: config.devPayoutAddress, suffix });
-      if (r.skipped) {
-        await repo.addStep({ cycleId: id, name: 'dev', status: 'skipped', detail: { reason: r.reason, amount: ui(amount) } });
-        return { status: 'skipped' };
-      }
-      await repo.addStep({ cycleId: id, name: 'dev', status: 'ok', signature: ledgerSignature(r.result), detail: { ...base, to: r.to.toLowerCase() } });
-      return { status: 'ok' };
+      r = await payDev(chain, { cycleId: id, amount, to: config.devPayoutAddress, suffix });
     } catch (err) {
-      return failed(id, 'dev', base, err);
+      return failed(id, 'dev', base, err, suffix);
     }
+    if (r.skipped) {
+      await repo.addStep({ cycleId: id, name: 'dev', status: 'skipped', detail: { reason: r.reason, amount: ui(amount) } });
+      return { status: 'skipped' };
+    }
+    await repo.addStep({ cycleId: id, name: 'dev', status: 'ok', signature: ledgerSignature(r.result), detail: { ...base, to: r.to.toLowerCase() } });
+    return { status: 'ok' };
   }
 
   const LEGS = { reward: rewardLeg, buyback: burnLeg, gas: gasLeg, dev: devLeg };
@@ -139,10 +167,19 @@ function createCycle({ config, repo, chain, log = (m) => console.log(`[moontra-b
       quote_gas: ok('gas') ? ui(split.gas) : 0,
       hype_expected: ok('gas') ? Number(formatUnits(BigInt(last('gas').detail.expectedHypeRaw), 18)) : 0,
       note: failedLegs.length ? `failed legs: ${failedLegs.join(', ')} — their shares stay in the wallet (scripts/recover.js)` : 'all legs done',
-      ...(rewardFailed ? { error: `the holders' share was not paid: ${reward.detail.error}` } : {}),
+      error: rewardFailed ? `the holders' share was not paid: ${reward.detail.error}` : null,
       ...extra,
     });
     return repo.getCycleWithSteps(id);
+  }
+
+  // The claim has started once its step exists or its send is live and not refused: past that
+  // point the fees are out of the pool, and the cycle must be resumed, never abandoned.
+  async function claimStarted(id) {
+    const c = await repo.getCycleWithSteps(id);
+    if (c && c.steps.some((s) => s.name === 'claim')) return true;
+    const row = await repo.findSend({ cycleId: id, leg: 'claim', step: 'claim' });
+    return Boolean(row && !row.dry_run && row.status !== 'refused');
   }
 
   async function run({ resumeId = null } = {}) {
@@ -153,7 +190,7 @@ function createCycle({ config, repo, chain, log = (m) => console.log(`[moontra-b
       if (!config.tokenAddress) throw new Error('TOKEN_ADDRESS is not set — Moontra has not launched yet');
       const l = await getLaunch();
 
-      if (!resumeId) {
+      if (!(await claimStarted(id))) {
         const fee = await checkRecipient();
         if (!fee.ok) throw new Error(`Moontra's creator fees go to ${fee.actual}, not this wallet ${fee.expected}; there is nothing this wallet can claim`);
         if (!chain.dryRun) {
@@ -197,6 +234,11 @@ function createCycle({ config, repo, chain, log = (m) => console.log(`[moontra-b
         return repo.getCycleWithSteps(id);
       }
       await repo.addStep({ cycleId: id, name: 'error', status: 'failed', detail: { message: err.message } });
+      if (await claimStarted(id)) {
+        await repo.updateCycle(id, { note: `stopped after the claim: ${err.message}; the cycle resumes on the next tick or restart` });
+        warn(`cycle ${id} unfinished, stopped after the claim: ${err.message}`);
+        return repo.getCycleWithSteps(id);
+      }
       await repo.finishCycle(id, { status: 'failed', error: err.message });
       warn(`cycle ${id} FAILED: ${err.message}`);
       return repo.getCycleWithSteps(id);
@@ -228,14 +270,26 @@ function createCycle({ config, repo, chain, log = (m) => console.log(`[moontra-b
     const c = await repo.getCycleWithSteps(id);
     if (!c) throw new Error(`no cycle ${id}`);
     if (c.dry_run) throw new Error('a dry-run cycle has nothing to recover');
+    if (chain.dryRun) throw new Error('recovery sends real transactions; run it with DRY_RUN=false');
     if (c.status === 'running') throw new Error(`cycle ${id} is unfinished; it resumes on its own`);
     const tries = c.steps.filter((s) => s.name === name);
     if (!tries.length || tries[tries.length - 1].status !== 'failed') throw new Error(`cycle ${id} has no failed ${name} leg to recover`);
+    if (!c.split_raw) throw new Error(`cycle ${id} has no recorded split`);
     const split = toBigs(c.split_raw);
     const amount = split[SHARE[name]];
-    const held = await tokenBalance(chain, config.quoteAddress);
-    if (held < amount) throw new Error(`the wallet holds ${ui(held)} ${config.quoteSymbol}, less than the ${ui(amount)} this leg needs`);
-    const r = await LEGS[name](id, await getLaunch(), amount, `#${tries.length + 1}`);
+    const suffix = `#${tries.length + 1}`;
+    // A retry whose send is already in the ledger is settled by the leg itself, whatever the wallet holds now.
+    if (!(await moneyRow(id, name, suffix))) {
+      const held = await tokenBalance(chain, config.quoteAddress);
+      if (held < amount) throw new Error(`the wallet holds ${ui(held)} ${config.quoteSymbol}, less than the ${ui(amount)} this leg needs`);
+    }
+    let r;
+    try {
+      r = await LEGS[name](id, await getLaunch(), amount, suffix);
+    } catch (err) {
+      if (err && err.maybeSent) err.message = `the retry's send may have gone out; run the same recovery again to settle it: ${err.message}`;
+      throw err;
+    }
     return { leg: name, status: r.status, cycle: await finish(id, split, { finished_at: c.finished_at }) };
   }
 
