@@ -204,10 +204,12 @@ async function addDistribution({
   receivedRaw = null, parked = null, status = 'ok',
 }) {
   const db = getDb();
-  if (signature !== null && signature !== undefined) {
-    const existing = await db
-      .collection('distributions')
-      .findOne({ cycle_id: cycleId, signature }, NO_ID);
+  // Idempotent per cycle on the transfer (each real distribution has its own), else on the signature.
+  const dedupe = transferSignature !== null && transferSignature !== undefined
+    ? { transfer_signature: transferSignature }
+    : (signature !== null && signature !== undefined ? { signature } : null);
+  if (dedupe) {
+    const existing = await db.collection('distributions').findOne({ cycle_id: cycleId, ...dedupe }, NO_ID);
     if (existing) return existing.id;
   }
   const id = await nextId('distributions');

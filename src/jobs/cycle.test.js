@@ -158,6 +158,7 @@ test('a held burn swap is settled on resume, never failed by a flaky read and ne
   const c2 = byId(await cycle.resumeUnfinished(), c1.id);
   assert.equal(c2.status, 'running');
   assert.ok(!c2.steps.some((s) => s.name === 'buyback' && s.status === 'failed'));
+  assert.match(c2.note, /\(0x[0-9a-f]{64}\)/); // the note names the pending swap
   flaky = false;
   const c3 = byId(await cycle.resumeUnfinished(), c1.id);
   assert.equal(c3.status, 'complete');
@@ -273,4 +274,98 @@ test('a dev cut is forwarded when DEV_PAYOUT_ADDRESS is set', async () => {
   const c = await cycle.run();
   assert.equal(step(c, 'dev').status, 'ok');
   assert.equal(step(c, 'dev').detail.amount, 100);
+});
+
+// A receipt for a send the node mined but reverted.
+const revertWhen = (world, pick) => ({ eth_getTransactionReceipt: async (p, next) => {
+  const r = await next();
+  const rec = world.sent.find((s) => s.hash === p[0]);
+  return r && rec && pick(rec) ? { ...r, status: '0x0' } : r;
+} });
+
+test('a reverted claim moved nothing: the cycle finishes failed, and the next cycle runs', async () => {
+  const world = montraWorld({ wallet: wallet.address, claimable: 1000n * E });
+  world.setBalance(A.montra, wallet.address, 0n);
+  let revert = true;
+  const p = setupWith({ world, handlers: revertWhen(world, (rec) => revert && rec.tx.to === A.hook) });
+  const c1 = await p.cycle.run();
+  assert.equal(c1.status, 'running');
+  world.state.claimable = 1000n * E; // the fake applied the claim's effects; a real revert leaves the fees claimable
+  const settled = c1.status === 'running' ? byId(await p.cycle.resumeUnfinished(), c1.id) : c1;
+  assert.equal(settled.status, 'failed');
+  assert.equal((await repo.getUnfinishedCycles()).filter((c) => c.id === c1.id).length, 0);
+  revert = false;
+  const second = setupWith({ world });
+  const c2 = await second.cycle.run();
+  assert.equal(c2.status, 'complete');
+});
+
+test('a claim that mined with no readable CreatorFeesClaimed log is held, with a note that says so', async () => {
+  const world = montraWorld({ wallet: wallet.address, claimable: 1000n * E });
+  world.setBalance(A.montra, wallet.address, 0n);
+  const strip = { eth_getTransactionReceipt: async (p, next) => { const r = await next(); return r && { ...r, logs: r.logs.filter((l) => l.address.toLowerCase() !== A.hook.toLowerCase()) }; } };
+  const p = setupWith({ world, handlers: strip });
+  const c = await p.cycle.run();
+  assert.equal(c.status, 'running');
+  assert.match(c.note, /could not be read from the hook's log \(0x[0-9a-f]{64}\); an operator must resolve cycle/);
+  await repo.finishCycle(c.id, { status: 'failed', error: 'test cleanup' });
+});
+
+test('a dry-run cycle that fails after its claim finishes failed with its real error', async () => {
+  const { cycle } = setup({ cfg: { dryRun: true, burnPct: 60, gasPct: 60 } });
+  const c = await cycle.run();
+  assert.equal(c.status, 'failed');
+  assert.match(c.error, /split exceeds/);
+});
+
+test('a held dev transfer is settled after a restart without DEV_PAYOUT_ADDRESS, not skipped', async () => {
+  let hold = true;
+  const dead = A.dead.slice(2).toLowerCase();
+  const { world, cycle } = setup({ cfg: { rewardPct: 60, devPct: 10, devPayoutAddress: A.dead }, world: { onSend: (rec) => (hold && isTransfer(rec) && rec.tx.data.includes(dead) ? { receipt: false } : null) } });
+  const c1 = await cycle.run();
+  assert.equal(c1.status, 'running');
+  hold = false;
+  world.land(world.sent.find((s) => isTransfer(s) && s.tx.data.includes(dead)).hash);
+  const p = setupWith({ world, cfg: { rewardPct: 60, devPct: 10, devPayoutAddress: null } });
+  const c2 = byId(await p.cycle.resumeUnfinished(), c1.id);
+  assert.equal(c2.status, 'complete');
+  assert.equal(step(c2, 'dev').status, 'ok');
+  assert.equal(world.sent.filter((s) => isTransfer(s) && s.tx.data.includes(dead)).length, 1);
+});
+
+test('a retry whose send is held says so; the second call settles it without a new send or a balance check', async () => {
+  let refuse = true; let hold = false;
+  const { world, cycle } = setup({ world: { onSend: (rec) => {
+    if (rec.tx.to !== A.router) return null;
+    if (refuse) throw revertWith('TooLittleReceived', [1n, 2n]);
+    return hold ? { receipt: false } : null;
+  } } });
+  const c = await cycle.run();
+  assert.equal(step(c, 'buyback').status, 'failed');
+  refuse = false; hold = true;
+  await assert.rejects(cycle.retryLeg(c.id, 'burn'), /the retry's send may have gone out; run the same recovery again to settle it: /);
+  hold = false;
+  world.land(world.sent.find((s) => s.tx.to === A.router).hash);
+  world.setBalance(A.montra, wallet.address, 0n); // the share is gone from the wallet: a balance check would refuse
+  const r = await cycle.retryLeg(c.id, 'burn');
+  assert.equal(r.status, 'ok');
+  assert.equal(r.cycle.quote_burned, 200);
+  assert.equal(world.sent.filter((s) => s.tx.to === A.router).length, 1);
+});
+
+test('a reverted reward transfer moved nothing: the leg is recorded failed and retryLeg pays holders once', async () => {
+  const world = montraWorld({ wallet: wallet.address, claimable: 1000n * E });
+  world.setBalance(A.montra, wallet.address, 0n);
+  let revert = true;
+  const p = setupWith({ world, handlers: revertWhen(world, (rec) => revert && isTransfer(rec)) });
+  const c1 = await p.cycle.run();
+  const c = c1.status === 'running' ? byId(await p.cycle.resumeUnfinished(), c1.id) : c1;
+  assert.equal(step(c, 'reward').status, 'failed');
+  assert.equal(c.status, 'failed');
+  revert = false;
+  world.setBalance(A.montra, wallet.address, 700n * E);
+  const r = await p.cycle.retryLeg(c.id, 'reward');
+  assert.equal(r.status, 'ok');
+  assert.equal(r.cycle.status, 'complete');
+  assert.equal((await repo.findSend({ cycleId: c.id, leg: 'reward', step: 'transfer#2' })).status, 'mined');
 });

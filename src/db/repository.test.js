@@ -42,7 +42,7 @@ test('a page of distributions comes back newest-first with a cursor', async () =
       rewardToken: '0xnvda',
       amountRaw: '1000',
       amountUi: 1.5,
-      transferSignature: REAL_TX,
+      transferSignature: `0x${String(i + 5).repeat(64)}`,
       signature: `0x${String(i).repeat(64)}`,
     });
   }
@@ -85,7 +85,7 @@ test('a failed distribution is excluded even when its hash looks real', async ()
   assert.ok(!page.rows.some((r) => r.cycle_id === cycleId), 'a failed distribution is not a payout');
 });
 
-test('addDistribution is idempotent per cycle and signature', async () => {
+test('addDistribution is idempotent per cycle and transfer', async () => {
   const cycleId = await repo.createCycle({ dryRun: false });
   const args = {
     cycleId, token: '0xAA', rewardToken: T, amountRaw: '2', amountUi: 2,
@@ -94,6 +94,8 @@ test('addDistribution is idempotent per cycle and signature', async () => {
   const first = await repo.addDistribution(args);
   const second = await repo.addDistribution(args);
   assert.strictEqual(second, first);
+  // a re-recorded transfer under another signature (a resumed parked reward) is the same money
+  assert.strictEqual(await repo.addDistribution({ ...args, signature: '0x' + 'e'.repeat(64) }), first);
   const page = await repo.getDistributionPage(500);
   assert.strictEqual(page.rows.filter((r) => r.cycle_id === cycleId).length, 1);
 });

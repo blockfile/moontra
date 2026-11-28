@@ -66,6 +66,7 @@ function createCycle({ config, repo, chain, log = (m) => console.log(`[moontra-b
       return { status: 'ok' };
     }
     err.maybeSent = true;
+    if (!err.hash) err.hash = row.hash;
     throw err;
   }
 
@@ -135,7 +136,7 @@ function createCycle({ config, repo, chain, log = (m) => console.log(`[moontra-b
     const base = { amount: ui(amount), amountRaw: String(amount) };
     let r;
     try {
-      r = await payDev(chain, { cycleId: id, amount, to: config.devPayoutAddress, suffix });
+      r = await payDev(chain, { cycleId: id, amount, to: config.devPayoutAddress, suffix, resume: Boolean(await moneyRow(id, 'dev', suffix)) });
     } catch (err) {
       return failed(id, 'dev', base, err, suffix);
     }
@@ -143,7 +144,7 @@ function createCycle({ config, repo, chain, log = (m) => console.log(`[moontra-b
       await repo.addStep({ cycleId: id, name: 'dev', status: 'skipped', detail: { reason: r.reason, amount: ui(amount) } });
       return { status: 'skipped' };
     }
-    await repo.addStep({ cycleId: id, name: 'dev', status: 'ok', signature: ledgerSignature(r.result), detail: { ...base, to: r.to.toLowerCase() } });
+    await repo.addStep({ cycleId: id, name: 'dev', status: 'ok', signature: ledgerSignature(r.result), detail: { ...base, to: r.to ? r.to.toLowerCase() : null } });
     return { status: 'ok' };
   }
 
@@ -173,14 +174,19 @@ function createCycle({ config, repo, chain, log = (m) => console.log(`[moontra-b
     return repo.getCycleWithSteps(id);
   }
 
-  // The claim has started once its step exists or its send is live and not refused: past that
-  // point the fees are out of the pool, and the cycle must be resumed, never abandoned.
-  async function claimStarted(id) {
+  // The claim has started once its step exists or its live send is on the ledger and neither
+  // refused nor reverted (those moved nothing; the fees stay claimable). A dry run's claim is only an
+  // eth_call, so a dry-run cycle never counts as started. Past that point the fees are out of the
+  // pool and the cycle must be resumed, never abandoned.
+  async function claimState(id) {
     const c = await repo.getCycleWithSteps(id);
-    if (c && c.steps.some((s) => s.name === 'claim')) return true;
+    if (!c || c.dry_run) return { started: false, row: null, hasStep: false };
+    const hasStep = c.steps.some((s) => s.name === 'claim');
     const row = await repo.findSend({ cycleId: id, leg: 'claim', step: 'claim' });
-    return Boolean(row && !row.dry_run && row.status !== 'refused');
+    const live = Boolean(row && !row.dry_run && row.status !== 'refused' && row.status !== 'reverted');
+    return { started: hasStep || live, row, hasStep };
   }
+  const claimStarted = async (id) => (await claimState(id)).started;
 
   async function run({ resumeId = null } = {}) {
     const id = resumeId ?? (await repo.createCycle({ dryRun: chain.dryRun }));
@@ -234,8 +240,12 @@ function createCycle({ config, repo, chain, log = (m) => console.log(`[moontra-b
         return repo.getCycleWithSteps(id);
       }
       await repo.addStep({ cycleId: id, name: 'error', status: 'failed', detail: { message: err.message } });
-      if (await claimStarted(id)) {
-        await repo.updateCycle(id, { note: `stopped after the claim: ${err.message}; the cycle resumes on the next tick or restart` });
+      const cs = await claimState(id);
+      if (cs.started) {
+        const unreadable = !cs.hasStep && cs.row && cs.row.status === 'mined' && /CreatorFeesClaimed/.test(err.message);
+        await repo.updateCycle(id, { note: unreadable
+          ? `the claim mined but its amount could not be read from the hook's log (${cs.row.hash}); an operator must resolve cycle ${id}`
+          : `stopped after the claim: ${err.message}; the cycle resumes on the next tick or restart` });
         warn(`cycle ${id} unfinished, stopped after the claim: ${err.message}`);
         return repo.getCycleWithSteps(id);
       }
