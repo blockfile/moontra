@@ -1,0 +1,70 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const OWNED = ['TOKEN_ADDRESS', 'DRY_RUN', 'WALLET_PRIVATE_KEY', 'REWARD_PCT', 'BURN_PCT', 'GAS_PCT', 'SLIPPAGE_PCT',
+  'TRIGGER_MODE', 'DEV_PAYOUT_ADDRESS', 'EXPLORER_TX_BASE', 'CORS_ORIGINS', 'RPC_URL', 'SEND_RPC_URL', 'MONTRA_ADDRESS'];
+function load(env = {}) {
+  for (const k of OWNED) delete process.env[k];
+  Object.assign(process.env, env);
+  delete require.cache[require.resolve('./config')];
+  return require('./config');
+}
+
+test('defaults are the approved design: 70/20/10, dry run, MONTRA, hourly trigger', () => {
+  const c = load();
+  assert.equal(c.dryRun, true);
+  assert.deepEqual([c.rewardPct, c.burnPct, c.gasPct, c.devPct], [70, 20, 10, 0]);
+  assert.equal(c.quoteAddress, '0x063F7Cc5339f92a5FD7BaF3D22233044FdA1F327');
+  assert.equal(c.registry, '0xF1E2FA75422F889e565F3142bdbf60B28dce2aa7');
+  assert.equal(c.deadAddress, '0x000000000000000000000000000000000000dEaD');
+  assert.equal(c.chainId, 99901);
+  assert.equal(c.rpcUrl, 'https://rpc.montramarkets.xyz');
+  assert.equal(c.sendRpcUrl, c.rpcUrl);
+  assert.equal(c.triggerMode, 'accumulation');
+  assert.equal(c.triggerSchedule, '0 * * * *');
+  assert.equal(c.pollSchedule, '* * * * *');
+  assert.equal(c.tokenAddress, null);
+  assert.equal(c.explorerTxBase, null);
+});
+
+test('the split refuses a leg outside 0..100 and a sum over 100', () => {
+  assert.throws(() => load({ REWARD_PCT: '101' }), /REWARD_PCT/);
+  assert.throws(() => load({ BURN_PCT: '-1' }), /BURN_PCT/);
+  assert.throws(() => load({ REWARD_PCT: '80', BURN_PCT: '20', GAS_PCT: '10' }), /100/);
+  assert.equal(load({ REWARD_PCT: '60', BURN_PCT: '20', GAS_PCT: '10' }).devPct, 10);
+});
+
+test('slippage must be below 100', () => {
+  assert.throws(() => load({ SLIPPAGE_PCT: '100' }), /SLIPPAGE_PCT/);
+});
+
+test('an unknown trigger mode falls back to accumulation', () => {
+  assert.equal(load({ TRIGGER_MODE: 'Token' }).triggerMode, 'token');
+  assert.equal(load({ TRIGGER_MODE: 'weekly' }).triggerMode, 'accumulation');
+});
+
+test('addresses are validated and checksummed', () => {
+  assert.throws(() => load({ DEV_PAYOUT_ADDRESS: '0x123' }), /DEV_PAYOUT_ADDRESS/);
+  assert.throws(() => load({ TOKEN_ADDRESS: 'nope' }), /TOKEN_ADDRESS/);
+  assert.equal(load({ TOKEN_ADDRESS: '0x063f7cc5339f92a5fd7baf3d22233044fda1f327' }).tokenAddress,
+    '0x063F7Cc5339f92a5FD7BaF3D22233044FdA1F327');
+});
+
+test('explorer base gets exactly one trailing slash; blank is null', () => {
+  assert.equal(load({ EXPLORER_TX_BASE: 'https://x.test/tx//' }).explorerTxBase, 'https://x.test/tx/');
+  assert.equal(load({ EXPLORER_TX_BASE: '' }).explorerTxBase, null);
+});
+
+test('the wallet is a lazy, non-enumerable getter', () => {
+  const dry = load({ DRY_RUN: 'true' });
+  assert.equal(Object.keys(dry).includes('wallet'), false);
+  assert.equal(dry.walletIsEphemeral, true);
+  assert.match(dry.wallet.address, /^0x[0-9a-fA-F]{40}$/);
+  const live = load({ DRY_RUN: 'false' });
+  assert.throws(() => live.wallet, /WALLET_PRIVATE_KEY is required/);
+  const keyed = load({ DRY_RUN: 'false', WALLET_PRIVATE_KEY: '59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d' });
+  assert.equal(keyed.walletIsEphemeral, false);
+  assert.equal(keyed.wallet.address, '0x70997970C51812dc3A010C7d01b50e0d17dc79C8');
+  assert.throws(() => load({ DRY_RUN: 'false', WALLET_PRIVATE_KEY: 'zz' }).wallet, /Could not parse WALLET_PRIVATE_KEY/);
+});
