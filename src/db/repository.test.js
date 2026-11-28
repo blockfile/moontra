@@ -10,17 +10,24 @@ let repo;
 
 test.before(async () => {
   mongo = await startMongo('moontra_repo_test');
-  for (const m of ['../config', './index', './repository']) {
-    delete require.cache[require.resolve(m)];
+  try {
+    for (const m of ['../config', './index', './repository']) {
+      delete require.cache[require.resolve(m)];
+    }
+    db = require('./index');
+    repo = require('./repository');
+    await db.connect();
+  } catch (err) {
+    // A failing setup must not leave mongod running and hang the suite.
+    if (db) await db.close().catch(() => {});
+    await mongo.stop();
+    throw err;
   }
-  db = require('./index');
-  repo = require('./repository');
-  await db.connect();
 });
 
 test.after(async () => {
-  await db.close();
-  await mongo.stop();
+  if (db) await db.close();
+  if (mongo) await mongo.stop().catch(() => {});
 });
 
 const REAL_TX = `0x${'a'.repeat(64)}`;
@@ -98,6 +105,7 @@ test('a send is upserted by cycle, leg and step, and a later write without raw k
   const s = await repo.findSend({ cycleId: id, leg: 'claim', step: 'claim' });
   assert.equal(s.status, 'mined');
   assert.equal(s.raw, '0xabc');
+  assert.equal(s.from, '0xf', 'addresses are stored lowercased');
   assert.equal((await repo.getUnsettledSends()).some((x) => x.cycle_id === id), false);
 });
 

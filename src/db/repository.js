@@ -49,14 +49,14 @@ function pickFields(fields) {
 }
 
 /** Set whitelisted fields only; does not finish the cycle. */
-async function updateCycle(id, fields) {
+async function updateCycle(id, fields = {}) {
   const $set = pickFields(fields);
   if (Object.keys($set).length === 0) return;
   await getDb().collection('cycles').updateOne({ id }, { $set });
 }
 
 /** Like updateCycle, plus finished_at (now unless given). */
-async function finishCycle(id, fields) {
+async function finishCycle(id, fields = {}) {
   const $set = { finished_at: fields.finished_at ?? new Date().toISOString(), ...pickFields(fields) };
   await getDb().collection('cycles').updateOne({ id }, { $set });
 }
@@ -168,7 +168,7 @@ async function recordSend({ cycleId, leg, step, status, raw, hash, nonce, dryRun
     status,
     hash: hash ?? null,
     nonce: nonce ?? null,
-    from: from ?? null,
+    from: from ? String(from).toLowerCase() : null,
     dry_run: dryRun ? 1 : 0,
     at: new Date().toISOString(),
   };
