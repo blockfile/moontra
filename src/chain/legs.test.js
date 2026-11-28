@@ -10,12 +10,15 @@ const { claim } = require('./claim');
 const { payHolders } = require('./reward');
 const { payDev } = require('./devpayout');
 
+const { fakeClock } = require('../../test/helpers/clock');
+
 const wallet = new Wallet(TEST_KEY);
 async function setup(opts = {}, cfg = {}) {
   const world = montraWorld({ wallet: wallet.address, ...opts });
   const repo = memorySends();
-  const ctx = testContext({ world, wallet, repo, config: testConfig(cfg) });
-  return { world, repo, ctx, launch: await loadLaunch(ctx) };
+  const clock = fakeClock();
+  const ctx = testContext({ world, wallet, repo, config: testConfig(cfg), clock });
+  return { world, repo, ctx, clock, launch: await loadLaunch(ctx) };
 }
 
 test('claim pays the wallet; the amount is the log, not the wallet balance', async () => {
@@ -247,12 +250,28 @@ const statuses = (repo) => {
   return seen;
 };
 
-test('runStep: held bytes whose nonce another transaction took are recorded dropped, then built fresh at a new nonce', async () => {
-  const { world, ctx, repo } = await setup();
+// wave 2 R1: a drop is suspected first and confirmed only on a resume at least 60 s later.
+test('runStep: held bytes whose nonce another transaction took are suspect first, dropped only 60 s later, then built fresh once', async () => {
+  const { world, ctx, repo, clock } = await setup();
   const { raw, hash } = await signedRaw(0);
   await repo.recordSend({ cycleId: 30, leg: 'reward', step: 'distribute', status: 'signed', raw, hash, nonce: 0, dryRun: false });
   await world.rpc.call('eth_sendRawTransaction', [await signedSelf(0)]); // lands at nonce 0
   const seen = statuses(repo);
+  // First resume: only a suspicion. The row keeps its status, nothing is sent, the step stays held.
+  await assert.rejects(distributeStep(ctx, 30), (e) => e.maybeSent === true && /looks dropped/.test(e.message) && e.hash === hash);
+  let held = await row(repo, 30);
+  assert.equal(held.status, 'signed');
+  assert.equal(held.drop_suspect.hash, hash);
+  assert.equal(held.drop_suspect.count, 1);
+  assert.equal(held.drop_suspect.at, new Date(clock.now()).toISOString());
+  assert.deepEqual(seen, []);
+  // Under 60 s later: still waiting, still nothing sent.
+  clock.advance(59_000);
+  await assert.rejects(distributeStep(ctx, 30), (e) => e.maybeSent === true && /looks dropped/.test(e.message));
+  assert.equal((await row(repo, 30)).status, 'signed');
+  assert.equal(world.sent.length, 1, 'only the other transaction');
+  // 60 s on, the same three reads say the same: dropped, and the step is built fresh once.
+  clock.advance(1_000);
   const r = await distributeStep(ctx, 30);
   assert.equal(seen[0], 'dropped');
   assert.notEqual(r.hash, hash);
@@ -260,10 +279,129 @@ test('runStep: held bytes whose nonce another transaction took are recorded drop
   assert.ok(!world.attempts.some((a) => a.raw === raw), 'the dead bytes are never re-sent');
   const fresh = world.sent.find((s) => s.hash === r.hash);
   assert.equal(fresh.tx.nonce, 1);
-  const after = await row(repo, 30);
-  assert.equal(after.status, 'mined');
-  assert.match(after.note, /dropped/);
-  assert.match(after.note, new RegExp(hash));
+  assert.equal(world.sent.length, 2);
+  held = await row(repo, 30);
+  assert.equal(held.status, 'mined');
+  assert.match(held.note, /dropped/);
+  assert.match(held.note, new RegExp(hash));
+  assert.equal(held.drop_suspect, undefined, 'the suspicion is cleared with the drop');
+});
+
+test('R1: bytes the node still knows (pending) are never suspect; they are re-sent identically', async () => {
+  const { world, ctx, repo } = await setup({ onSend: () => ({ receipt: false }) });
+  const { raw, hash } = await signedRaw(0);
+  await repo.recordSend({ cycleId: 35, leg: 'reward', step: 'distribute', status: 'sent', raw, hash, nonce: 0, dryRun: false });
+  await world.rpc.call('eth_sendRawTransaction', [raw]); // taken, pending, no receipt yet
+  await world.rpc.call('eth_sendRawTransaction', [await signedSelf(1)]);
+  world.land(world.sent[1].hash); // a later nonce lands: the mined count (2) is past ours, but ours is pending
+  await assert.rejects(distributeStep(ctx, 35, { build: async () => { throw new Error('must not build'); } }), (e) => e.maybeSent === true);
+  const r = await row(repo, 35);
+  assert.equal(r.drop_suspect, undefined);
+  assert.notEqual(r.status, 'dropped');
+  assert.ok(world.attempts.filter((a) => a.raw === raw).length >= 2, 'the identical bytes were re-sent');
+});
+
+test('R1: a suspicion is cleared when the node knows the transaction again', async () => {
+  const { world, ctx, repo, clock } = await setup();
+  const { raw, hash } = await signedRaw(0);
+  await repo.recordSend({ cycleId: 36, leg: 'reward', step: 'distribute', status: 'sent', raw, hash, nonce: 0, dryRun: false });
+  await world.rpc.call('eth_sendRawTransaction', [raw]); // it landed...
+  const lag = { receipt: true, tx: true };
+  const lagging = overlayRpc(world.rpc, {
+    eth_getTransactionReceipt: async (p, next) => (lag.receipt && p[0] === hash ? null : next()),
+    eth_getTransactionByHash: async (p, next) => (lag.tx && p[0] === hash ? null : next()),
+  });
+  const ctx2 = testContext({ world: { ...world, rpc: lagging }, wallet, repo, config: testConfig(), clock });
+  await assert.rejects(distributeStep(ctx2, 36), (e) => e.maybeSent === true && /looks dropped/.test(e.message)); // ...but this node has neither
+  assert.equal((await row(repo, 36)).drop_suspect.hash, hash);
+  clock.advance(61_000);
+  lag.tx = false; // the node knows it now, the receipt read still lags
+  await assert.rejects(distributeStep(ctx2, 36, { build: async () => { throw new Error('must not build'); } }), (e) => e.maybeSent === true);
+  assert.equal((await row(repo, 36)).drop_suspect, undefined, 'cleared');
+  lag.receipt = false;
+  const r = await distributeStep(ctx, 36, { build: async () => { throw new Error('must not build'); } });
+  assert.equal(r.hash, hash);
+  assert.equal((await row(repo, 36)).status, 'mined');
+});
+
+test('R1: a suspicion recorded for other bytes does not count for new ones', async () => {
+  const { world, ctx, repo, clock } = await setup();
+  const { raw, hash } = await signedRaw(0);
+  await repo.recordSend({ cycleId: 37, leg: 'reward', step: 'distribute', status: 'signed', raw, hash, nonce: 0, dryRun: false });
+  await repo.markDropSuspect({ cycleId: 37, leg: 'reward', step: 'distribute' }, { at: new Date(clock.now() - 3_600_000).toISOString(), count: 1, hash: '0x' + '77'.repeat(32) });
+  await world.rpc.call('eth_sendRawTransaction', [await signedSelf(0)]);
+  await assert.rejects(distributeStep(ctx, 37), (e) => e.maybeSent === true && /looks dropped/.test(e.message));
+  const r = await row(repo, 37);
+  assert.equal(r.status, 'signed', 'not dropped on an old suspicion of other bytes');
+  assert.equal(r.drop_suspect.hash, hash);
+});
+
+test('R1: a transaction-by-hash read that fails leaves the step unfinished, never dropped', async () => {
+  const world = montraWorld({ wallet: wallet.address });
+  const rpc = overlayRpc(world.rpc, { eth_getTransactionByHash: async () => { throw new Error('tx read failed'); } });
+  const repo = memorySends();
+  const ctx = testContext({ world: { ...world, rpc }, wallet, repo, config: testConfig() });
+  const { raw, hash } = await signedRaw(0);
+  await repo.recordSend({ cycleId: 38, leg: 'reward', step: 'distribute', status: 'signed', raw, hash, nonce: 0, dryRun: false });
+  await world.rpc.call('eth_sendRawTransaction', [await signedSelf(0)]);
+  await assert.rejects(distributeStep(ctx, 38), (e) => e.maybeSent === true && /tx read failed/.test(e.message));
+  const r = await row(repo, 38);
+  assert.equal(r.status, 'signed');
+  assert.equal(r.drop_suspect, undefined);
+});
+
+// The reviewer's N2 probe: a landed transfer whose receipt is read from a node a block behind.
+async function heldTransfer() {
+  let hold = true;
+  const world = montraWorld({ wallet: wallet.address, onSend: (rec) => (hold && rec.tx.to === A.montra ? { receipt: false } : null) });
+  world.setBalance(A.montra, wallet.address, 2000n * 10n ** 18n);
+  const sends = memorySends();
+  const clock = fakeClock();
+  const launch = { moontra: { token: A.moontra } };
+  const first = testContext({ world, wallet, repo: sends, config: testConfig(), clock });
+  await assert.rejects(payHolders(first, { cycleId: 9, launch, amount: 700n * 10n ** 18n }), (e) => e.maybeSent === true);
+  const held = await sends.findSend({ cycleId: 9, leg: 'reward', step: 'transfer' });
+  assert.equal(held.status, 'sent');
+  hold = false;
+  world.land(held.hash); // it LANDED: the up-to-date node's count is now nonce + 1
+  const transfers = () => world.sent.filter((s) => s.tx.to === A.montra && TOKEN.parseTransaction({ data: s.tx.data }).name === 'transfer');
+  return { world, sends, clock, launch, held, transfers };
+}
+
+test('R1 (probe N2): a landed transfer whose receipt read lags is never dropped and never paid twice', async () => {
+  const { world, sends, clock, launch, held, transfers } = await heldTransfer();
+  let lagged = false;
+  const read = overlayRpc(world.rpc, { eth_getTransactionReceipt: async (p, next) => {
+    if (!lagged && p[0] === held.hash) { lagged = true; return null; }
+    return next();
+  } });
+  const second = testContext({ world: { ...world, rpc: read }, wallet, repo: sends, config: testConfig(), clock });
+  const r = await payHolders(second, { cycleId: 9, launch, amount: 700n * 10n ** 18n });
+  assert.equal(transfers().length, 1, 'paid once');
+  assert.equal(r.transfer.hash, held.hash);
+  const row9 = await sends.findSend({ cycleId: 9, leg: 'reward', step: 'transfer' });
+  assert.equal(row9.status, 'mined');
+  assert.equal(row9.drop_suspect, undefined);
+});
+
+test('R1 (probe N2, worse): receipt and transaction both read from a lagging node: suspect, then settled mined, never re-signed', async () => {
+  const { world, sends, clock, launch, held, transfers } = await heldTransfer();
+  let lagging = true;
+  const read = overlayRpc(world.rpc, {
+    eth_getTransactionReceipt: async (p, next) => (lagging && p[0] === held.hash ? null : next()),
+    eth_getTransactionByHash: async (p, next) => (lagging && p[0] === held.hash ? null : next()),
+  });
+  const second = testContext({ world: { ...world, rpc: read }, wallet, repo: sends, config: testConfig(), clock });
+  await assert.rejects(payHolders(second, { cycleId: 9, launch, amount: 700n * 10n ** 18n }), (e) => e.maybeSent === true && /looks dropped/.test(e.message));
+  assert.equal((await sends.findSend({ cycleId: 9, leg: 'reward', step: 'transfer' })).status, 'sent');
+  clock.advance(61_000);
+  lagging = false; // the node has caught up by the confirming resume
+  await payHolders(second, { cycleId: 9, launch, amount: 700n * 10n ** 18n });
+  const row9 = await sends.findSend({ cycleId: 9, leg: 'reward', step: 'transfer' });
+  assert.equal(row9.status, 'mined');
+  assert.equal(row9.hash, held.hash);
+  assert.equal(transfers().length, 1, 'paid once');
+  assert.ok(!world.attempts.some((a) => a.tx.to === A.montra && a.hash !== held.hash && TOKEN.parseTransaction({ data: a.tx.data }).name === 'transfer'), 'never re-signed');
 });
 
 test('runStep: held bytes that landed themselves are settled from their receipt, not dropped', async () => {

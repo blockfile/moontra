@@ -3,7 +3,7 @@ const { Interface } = require('ethers');
 const { latestBlock } = require('../montra/call');
 const { buildApprove, buildBuy, buyDirection, quoteExactIn } = require('../montra/trade');
 const { allowance } = require('./balances');
-const { runStep, findLogs, refuseZeroQuote } = require('./steps');
+const { runStep, findLogs, refuseZeroQuote, LegError, ZERO_QUOTE } = require('./steps');
 
 const TRANSFER = new Interface(['event Transfer(address indexed from, address indexed to, uint256 value)']);
 
@@ -26,7 +26,12 @@ async function buyAndBurn(ctx, { cycleId, launch, amount, suffix = '' }) {
   const { timestamp } = await latestBlock(ctx.read);
   const swap = await runStep(ctx, {
     cycleId, leg: 'buyback', step: `swap${suffix}`, kind: 'trade', cap: 400000n,
-    build: async () => buildBuy({ router, key, quoteIsCurrency0, quote: montra, amountIn: amount, minOut, recipient: ctx.config.deadAddress, deadline: BigInt(timestamp + 300) }),
+    // Only a fresh build calls this (a first send, or a rebuild after a confirmed drop): a swap with
+    // no price is never built, so it can never trade with minOut 0.
+    build: async () => {
+      if (expectedOut === 0n) throw new LegError(ZERO_QUOTE);
+      return buildBuy({ router, key, quoteIsCurrency0, quote: montra, amountIn: amount, minOut, recipient: ctx.config.deadAddress, deadline: BigInt(timestamp + 300) });
+    },
   });
   let bought = null;
   if (swap.receipt) {

@@ -4,7 +4,7 @@ const { latestBlock, callView } = require('../montra/call');
 const { buildApprove } = require('../montra/trade');
 const { PERMIT2, MAX_UINT160, gasPath, encodeExactIn, buildExecute, quoteRoute } = require('../montra/universal');
 const { allowance, hypeBalance } = require('./balances');
-const { runStep, refuseZeroQuote } = require('./steps');
+const { runStep, refuseZeroQuote, LegError, ZERO_QUOTE } = require('./steps');
 
 const PERMIT_FOR_SEC = 30 * 24 * 3600; // a month; renewed when under a day remains
 const RENEW_UNDER_SEC = 24 * 3600;
@@ -40,9 +40,11 @@ async function sellForGas(ctx, { cycleId, launch, amount, suffix = '', ignoreCei
   const swapInput = encodeExactIn({ currencyIn: montra, path, amountIn: amount, minOut, currencyOut: ZeroAddress });
   const swap = await runStep(ctx, {
     cycleId, leg: 'gas', step: `swap${suffix}`, kind: 'trade', cap: 600000n,
-    // The block is read again right before the swap is built: the approvals may have taken
-    // minutes, and a deadline from the first read could already be close.
+    // Only a fresh build calls this (a first send, or a rebuild after a confirmed drop): a swap with
+    // no price is never built. The block is read again right before the swap is built: the
+    // approvals may have taken minutes, and a deadline from the first read could already be close.
     build: async () => {
+      if (expectedOut === 0n) throw new LegError(ZERO_QUOTE);
       const { timestamp: now } = await latestBlock(ctx.read);
       return buildExecute({ universalRouter, swapInput, deadline: BigInt(now + 300) });
     },

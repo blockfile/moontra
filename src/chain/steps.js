@@ -53,20 +53,65 @@ function unfinished(err) {
 const MOVED_NOTHING = new Set(['refused', 'dropped']);
 const movedNothing = (row) => MOVED_NOTHING.has(row.status);
 
-// Held bytes can never land once another transaction has taken their nonce. The count is read
-// first and the receipt after it, so bytes of ours that landed are seen as landed, never dropped.
-// Any read that fails is no verdict: the caller treats it as "may have gone out".
-async function supersededBy(ctx, row) {
-  if (row.nonce === null || row.nonce === undefined) return null;
+// Held bytes can never land once another transaction has taken their nonce. But Montra's RPC
+// serves each read from one of several nodes, which can be a block apart (docs 2160), so the count
+// and the receipt may come from different nodes. A drop is therefore decided in two phases:
+//   suspicion     the mined count is past the row's nonce, and then (read after the count) the
+//                 node has neither a receipt nor the transaction: the row is marked drop_suspect
+//                 and stays held;
+//   confirmation  on a resume at least DROP_CONFIRM_MS later, the same three reads say the same:
+//                 only then is it dropped and the step rebuilt.
+// A receipt or a known transaction at any point clears the suspicion and the bytes are settled
+// or re-sent as they are. Any read that fails is no verdict: the step stays held.
+const DROP_CONFIRM_MS = 60_000;
+
+async function dropVerdict(ctx, key, row) {
+  if (row.nonce === null || row.nonce === undefined) return { act: 'resend' };
+  const suspect = row.drop_suspect && row.drop_suspect.hash === row.hash ? row.drop_suspect : null;
+  const clear = async () => { if (row.drop_suspect) await ctx.repo.markDropSuspect(key, null); };
   const count = Number(BigInt(await ctx.read.call('eth_getTransactionCount', [ctx.wallet.address, 'latest'])));
-  if (count <= Number(row.nonce)) return null;
-  const receipt = await ctx.read.call('eth_getTransactionReceipt', [row.hash]);
-  return receipt ? null : { count };
+  if (count <= Number(row.nonce)) { await clear(); return { act: 'resend' }; }
+  if (await ctx.read.call('eth_getTransactionReceipt', [row.hash])) { await clear(); return { act: 'resend' }; }
+  if (await ctx.read.call('eth_getTransactionByHash', [row.hash])) { await clear(); return { act: 'resend' }; }
+  if (!suspect) {
+    const fresh = { at: new Date(ctx.now()).toISOString(), count, hash: row.hash };
+    await ctx.repo.markDropSuspect(key, fresh);
+    return { act: 'wait', suspect: fresh };
+  }
+  if (ctx.now() - Date.parse(suspect.at) < DROP_CONFIRM_MS) return { act: 'wait', suspect };
+  return { act: 'drop', suspect, count };
 }
+
+// Settles a live signed/sent row that carries its bytes, exactly as a resume does, and never
+// builds anything: { hash, receipt } once settled, { dropped: true } once a drop is confirmed (the
+// row is then recorded 'dropped'), else it throws marked maybeSent (the send may still land).
+async function settleHeld(ctx, key, row, { kind = 'trade', persist }) {
+  let v;
+  try { v = await dropVerdict(ctx, key, row); } catch (err) { throw unfinished(err); }
+  if (v.act === 'wait') {
+    const err = new LegError(`${key.leg}/${key.step}: ${row.hash} at nonce ${row.nonce} looks dropped (its nonce is used, and the node has no receipt and no such transaction since ${v.suspect.at}); it is rebuilt only if that still holds ${DROP_CONFIRM_MS / 1000} s on`);
+    err.hash = row.hash;
+    throw unfinished(err);
+  }
+  if (v.act === 'drop') {
+    const note = `dropped: the bytes ${row.hash} at nonce ${row.nonce} can never land; suspected at ${v.suspect.at} and confirmed with the account's mined count at ${v.count}, no receipt and no such transaction`;
+    try {
+      await ctx.repo.recordSend({ ...key, status: 'dropped', hash: row.hash, nonce: row.nonce, dryRun: false, from: ctx.wallet.address, note });
+      await ctx.repo.markDropSuspect(key, null);
+    } catch (err) { throw unfinished(err); }
+    return { dropped: true };
+  }
+  try {
+    const r = await ctx.sender.resend({ address: ctx.wallet.address, raw: row.raw, hash: row.hash, nonce: row.nonce, kind, persist });
+    return { hash: r.hash, receipt: r.receipt || null };
+  } catch (err) { throw unfinished(err); }
+}
+
+const persistFor = (ctx, key) => (p) => ctx.repo.recordSend({ ...key, status: p.status, raw: p.raw, hash: p.hash, nonce: p.nonce, dryRun: Boolean(p.dryRun), from: ctx.wallet.address });
 
 async function runStep(ctx, { cycleId, leg, step, kind = 'trade', cap, build }) {
   const key = { cycleId, leg, step };
-  const persist = (p) => ctx.repo.recordSend({ ...key, status: p.status, raw: p.raw, hash: p.hash, nonce: p.nonce, dryRun: Boolean(p.dryRun), from: ctx.wallet.address });
+  const persist = persistFor(ctx, key);
   const prior = await ctx.repo.findSend(key);
   const live = prior && !prior.dry_run;
   if (ctx.dryRun) {
@@ -82,19 +127,9 @@ async function runStep(ctx, { cycleId, leg, step, kind = 'trade', cap, build }) 
     if (!((prior.status === 'signed' || prior.status === 'sent') && prior.raw)) {
       throw unfinished(new LegError(`cannot tell whether ${leg}/${step} went out (status ${prior.status})`));
     }
-    let gone;
-    try { gone = await supersededBy(ctx, prior); } catch (err) { throw unfinished(err); }
-    if (!gone) {
-      try {
-        const r = await ctx.sender.resend({ address: ctx.wallet.address, raw: prior.raw, hash: prior.hash, nonce: prior.nonce, kind, persist });
-        return { hash: r.hash, receipt: r.receipt || null, dryRun: false, resumed: true };
-      } catch (err) { throw unfinished(err); }
-    }
-    // Nothing moved: the leg is built afresh below, at a new nonce.
-    const note = `dropped: the bytes ${prior.hash} at nonce ${prior.nonce} can never land; the account's mined count is ${gone.count} and they have no receipt`;
-    try {
-      await ctx.repo.recordSend({ ...key, status: 'dropped', hash: prior.hash, nonce: prior.nonce, dryRun: false, from: ctx.wallet.address, note });
-    } catch (err) { throw unfinished(err); }
+    const out = await settleHeld(ctx, key, prior, { kind, persist });
+    if (!out.dropped) return { hash: out.hash, receipt: out.receipt, dryRun: false, resumed: true };
+    // A confirmed drop moved nothing: the step is built afresh below, at a new nonce.
   }
   const body = await build();
   if (!body) return null;
@@ -121,4 +156,11 @@ async function refuseZeroQuote(ctx, swapKey, expectedOut) {
   throw new LegError(ZERO_QUOTE);
 }
 
-module.exports = { runStep, ledgerSignature, findLogs, gasLimitFor, LegError, movedNothing, refuseZeroQuote, ZERO_QUOTE };
+// A send settled outside any leg (an orphaned recovery send, its cycle no longer running): the
+// same rules as a resume, and nothing else is recorded. `kind` only paces a re-send.
+async function settleSend(ctx, row) {
+  const key = { cycleId: row.cycle_id, leg: row.leg, step: row.step };
+  return settleHeld(ctx, key, row, { kind: 'trade', persist: persistFor(ctx, key) });
+}
+
+module.exports = { runStep, settleSend, ledgerSignature, findLogs, gasLimitFor, LegError, movedNothing, refuseZeroQuote, ZERO_QUOTE, DROP_CONFIRM_MS };

@@ -192,6 +192,20 @@ async function findSend({ cycleId, leg, step }) {
   return getDb().collection('sends').findOne({ cycle_id: cycleId, leg, step }, NO_ID);
 }
 
+/** Every send row of one cycle's leg (all its steps and retries). */
+async function getSends({ cycleId, leg }) {
+  return getDb().collection('sends').find({ cycle_id: cycleId, leg }, NO_ID).toArray();
+}
+
+/**
+ * The first phase of a drop: `{ at, count, hash }` marks held bytes whose nonce looks used while
+ * no node knows them; null clears it. The row's status is left alone.
+ */
+async function markDropSuspect({ cycleId, leg, step }, suspect) {
+  const update = suspect ? { $set: { drop_suspect: suspect } } : { $unset: { drop_suspect: '' } };
+  await getDb().collection('sends').updateOne({ cycle_id: cycleId, leg, step }, update);
+}
+
 /**
  * Live sends that were signed or sent but never confirmed, oldest first. A `dropped` row (bytes
  * whose nonce another transaction took) moved nothing and is not listed.
@@ -420,6 +434,8 @@ module.exports = {
   getFailedLegs,
   recordSend,
   findSend,
+  getSends,
+  markDropSuspect,
   getUnsettledSends,
   getOrphanedSends,
   addDistribution,

@@ -240,6 +240,14 @@ function memorySends() {
       rows.set(key(r), { ...prev, cycle_id: r.cycleId, leg: r.leg, step: r.step, status: r.status, hash: r.hash, nonce: r.nonce,
         dry_run: r.dryRun ? 1 : 0, raw: r.raw ?? prev.raw, error: r.error ?? prev.error, note: r.note ?? prev.note });
     },
+    async markDropSuspect(q, suspect) {
+      const prev = rows.get(key(q));
+      if (!prev) return;
+      const next = { ...prev };
+      if (suspect) next.drop_suspect = suspect; else delete next.drop_suspect;
+      rows.set(key(q), next);
+    },
+    async getSends({ cycleId, leg }) { return [...rows.values()].filter((r) => r.cycle_id === cycleId && r.leg === leg); },
   };
 }
 

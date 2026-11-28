@@ -58,7 +58,13 @@ function fakeChain({ now, baseFee = 500_000_000n, contracts = {}, onSend, extra 
     eth_getBalance: () => toQuantity(10n ** 21n),
     eth_estimateGas: () => toQuantity(60_000n),
     eth_getTransactionReceipt: ([h]) => receipts.get(h) || null,
-    eth_getTransactionByHash: () => null,
+    // As a node answers: a taken send is known, pending (blockNumber null) or mined; anything else is null.
+    eth_getTransactionByHash: ([h]) => {
+      const rec = byHash.get(h);
+      if (!rec) return null;
+      const r = receipts.get(h);
+      return { hash: h, from: rec.from, to: rec.tx.to, nonce: toQuantity(rec.tx.nonce), blockNumber: r ? r.blockNumber : null };
+    },
     eth_call: ethCallHandler(contracts),
     eth_sendRawTransaction: ([raw]) => {
       const tx = Transaction.from(raw);

@@ -24,13 +24,13 @@ test.before(async () => {
 });
 test.after(async () => { await db.close(); await mongo.stop(); });
 
-function setup({ world: w = {}, cfg = {} } = {}) {
+function setup({ world: w = {}, cfg = {}, clock = fakeClock() } = {}) {
   const world = montraWorld({ wallet: wallet.address, claimable: 1000n * E, ...w });
   world.setBalance(A.montra, wallet.address, 0n);
   const config = testConfig(cfg);
-  const chain = testContext({ world, wallet, repo, config });
+  const chain = testContext({ world, wallet, repo, config, clock });
   const cycle = createCycle({ config, repo, chain, log: () => {}, warn: () => {} });
-  return { world, cycle, chain, config };
+  return { world, cycle, chain, config, clock };
 }
 const names = (c) => c.steps.map((s) => s.name);
 const step = (c, n) => c.steps.filter((s) => s.name === n).pop();
@@ -102,11 +102,10 @@ const revertWith = (name, args = []) => new RpcError({ code: 3, message: 'execut
 const byId = (list, id) => list.find((c) => c.id === id);
 
 // A second process on the same world, with its own read path (so a read can be made to fail).
-function setupWith({ world, cfg = {}, handlers = {} }) {
+function setupWith({ world, cfg = {}, handlers = {}, clock = fakeClock() }) {
   const config = testConfig(cfg);
-  const clock = fakeClock();
   const chain = createChainContext({ config, wallet, repo, read: overlayRpc(world.rpc, handlers), sendRpc: world.rpc, sleep: clock.sleep, now: clock.now });
-  return { chain, cycle: createCycle({ config, repo, chain, log: () => {}, warn: () => {} }) };
+  return { chain, clock, cycle: createCycle({ config, repo, chain, log: () => {}, warn: () => {} }) };
 }
 
 test('reward transfer mined, distribute refused: the holders\' share is in the token, parked, never re-sent', async () => {
@@ -378,7 +377,7 @@ const says = (message) => (err) => { assert.equal(err.message, message); return 
 test('C1: a recovery is refused while another cycle\'s send is held; once that nonce is taken elsewhere the held swap is dropped, rebuilt, and the cycle completes', async () => {
   // The reviewer's superseded probe: cycle B's burn fails, cycle A's burn swap is held at nonce N.
   let mode = 'refuse';
-  const { world, cycle } = setup({ world: { onSend: (rec) => {
+  const { world, cycle, clock } = setup({ world: { onSend: (rec) => {
     if (rec.tx.to !== A.router) return null;
     if (mode === 'refuse') throw revertWith('TooLittleReceived', [1n, 2n]);
     if (mode === 'drop') throw new RpcError({ code: -32000, message: 'upstream hiccup' }); // not taken; unknown, so maybe sent
@@ -398,6 +397,12 @@ test('C1: a recovery is refused while another cycle\'s send is held; once that n
   assert.equal(await repo.findSend({ cycleId: b.id, leg: 'buyback', step: 'swap#2' }), null);
   // Any other use of the key takes nonce N; A's held bytes can never land now.
   await world.rpc.call('eth_sendRawTransaction', [await selfSend(held.nonce)]);
+  // wave 2 R1: the first resume only suspects the drop; a resume 60 s later confirms it.
+  const suspected = byId(await cycle.resumeUnfinished(), a.id);
+  assert.equal(suspected.status, 'running');
+  assert.match(suspected.note, new RegExp(held.hash));
+  assert.equal((await repo.findSend({ cycleId: a.id, leg: 'buyback', step: 'swap' })).drop_suspect.hash, held.hash);
+  clock.advance(61_000);
   const out = byId(await cycle.resumeUnfinished(), a.id);
   assert.equal(out.status, 'complete');
   assert.equal(step(out, 'buyback').status, 'ok');
@@ -447,12 +452,14 @@ test('C1: a recovery is refused while another recovery\'s send is held; that rec
 
 test('C1: a dropped claim moved nothing, so the cycle claims afresh', async () => {
   let drop = true;
-  const { world, cycle } = setup({ world: { onSend: (rec) => { if (drop && rec.tx.to === A.hook) throw new RpcError({ code: -32000, message: 'upstream hiccup' }); return null; } } });
+  const { world, cycle, clock } = setup({ world: { onSend: (rec) => { if (drop && rec.tx.to === A.hook) throw new RpcError({ code: -32000, message: 'upstream hiccup' }); return null; } } });
   const c1 = await cycle.run();
   assert.equal(c1.status, 'running');
   const held = await repo.findSend({ cycleId: c1.id, leg: 'claim', step: 'claim' });
   drop = false;
   await world.rpc.call('eth_sendRawTransaction', [await selfSend(held.nonce)]);
+  assert.equal(byId(await cycle.resumeUnfinished(), c1.id).status, 'running', 'suspected, not yet dropped');
+  clock.advance(61_000);
   const c2 = byId(await cycle.resumeUnfinished(), c1.id);
   assert.equal(c2.status, 'complete');
   assert.equal(c2.quote_claimed, 1000);
@@ -463,14 +470,17 @@ test('C1: a dropped claim whose rebuild fails before sending moved nothing: the 
   let drop = true;
   const world = montraWorld({ wallet: wallet.address, claimable: 1000n * E, onSend: (rec) => { if (drop && rec.tx.to === A.hook) throw new RpcError({ code: -32000, message: 'upstream hiccup' }); return null; } });
   world.setBalance(A.montra, wallet.address, 0n);
-  const first = setupWith({ world });
+  const clock = fakeClock(); // both processes read the same time
+  const first = setupWith({ world, clock });
   const c1 = await first.cycle.run();
   assert.equal(c1.status, 'running');
   const held = await repo.findSend({ cycleId: c1.id, leg: 'claim', step: 'claim' });
   drop = false;
   await world.rpc.call('eth_sendRawTransaction', [await selfSend(held.nonce)]);
   const hook = A.hook.toLowerCase();
-  const noEstimate = setupWith({ world, handlers: { eth_estimateGas: (p, next) => { if (String(p[0].to).toLowerCase() === hook) throw new Error('estimate down'); return next(); } } });
+  const noEstimate = setupWith({ world, clock, handlers: { eth_estimateGas: (p, next) => { if (String(p[0].to).toLowerCase() === hook) throw new Error('estimate down'); return next(); } } });
+  assert.equal(byId(await noEstimate.cycle.resumeUnfinished(), c1.id).status, 'running', 'suspected, not yet dropped');
+  clock.advance(61_000);
   const c2 = byId(await noEstimate.cycle.resumeUnfinished(), c1.id);
   assert.equal(c2.status, 'failed');
   assert.match(c2.error, /could not estimate gas/);
@@ -518,3 +528,32 @@ test('minor 3: a burn quoted at 0 fails its leg before any send; the other legs 
   assert.equal(world.attempts.filter((s) => s.tx.to === A.router).length, 0);
   assert.ok(!world.attempts.some((s) => s.tx.to === A.montra && s.tx.data.includes(A.router.slice(2).toLowerCase())), 'no approval for the router either');
 });
+
+// ---- final fixes wave 2 R1 (N3): a dropped swap rebuilt under a zero quote never trades ----
+for (const [label, to, leg, zero] of [
+  ['burn', A.router, 'buyback', (world) => { world.state.buyOut = () => 0n; }],
+  ['gas', A.universalRouter, 'gas', (world) => { world.state.routeOut = () => 0n; }],
+]) {
+  test(`R1 (N3): a dropped ${label} swap rebuilt while its pool quotes 0 fails its leg and sends no trade`, async () => {
+    let drop = true;
+    const { world, cycle, clock } = setup({ world: { onSend: (rec) => {
+      if (drop && rec.tx.to === to) throw new RpcError({ code: -32000, message: 'upstream hiccup' }); // not taken; maybe sent
+      return null;
+    } } });
+    const c1 = await cycle.run();
+    assert.equal(c1.status, 'running');
+    const held = await repo.findSend({ cycleId: c1.id, leg, step: 'swap' });
+    assert.equal(held.status, 'signed');
+    drop = false;
+    await world.rpc.call('eth_sendRawTransaction', [await selfSend(held.nonce)]); // its nonce is used elsewhere
+    assert.equal(byId(await cycle.resumeUnfinished(), c1.id).status, 'running', 'suspected');
+    zero(world);
+    clock.advance(61_000);
+    const c2 = byId(await cycle.resumeUnfinished(), c1.id);
+    assert.equal(c2.status, 'complete');
+    assert.equal(step(c2, leg).status, 'failed');
+    assert.equal(step(c2, leg).detail.error, 'the quote for this swap is 0; not trading without a price');
+    assert.equal((await repo.findSend({ cycleId: c1.id, leg, step: 'swap' })).status, 'dropped');
+    assert.equal(world.sent.filter((s) => s.tx.to === to).length, 0, 'no trade, with minOut 0 or otherwise');
+  });
+}

@@ -190,11 +190,22 @@ the identical signed bytes re-sent, never re-signed) and resumes the cycle from 
 is not finished. A cycle that stays held records a repeated error once, not once a tick. Pausing
 stops this too; resume to let it settle.
 
-**A dropped send is rebuilt.** Held bytes can never land once another transaction has used their
-nonce. When the account's mined nonce count is past a held send's nonce and the send still has no
-receipt (read after the count), the bot records it `dropped` (with a note naming the old hash) and
-builds that step afresh at a new nonce. A dropped send moved nothing. A read that fails is no
-verdict: the cycle stays held and the next tick tries again.
+**A dropped send is rebuilt, in two phases.** Held bytes can never land once another transaction
+has used their nonce. But Montra's RPC answers each read from one of several nodes, which can be a
+block apart, so one reading can mistake a landed send for a lost one. The bot therefore decides in
+two phases:
+
+- **Suspicion.** The account's mined nonce count is past the held send's nonce, and then (read
+  after the count) the node has neither a receipt nor the transaction itself. The send row gets a
+  `drop_suspect` mark (`{ at, count, hash }`), keeps its status, and the cycle stays held.
+- **Confirmation.** On a tick at least 60 seconds later, the same three reads say the same. Only
+  then does the bot record the send `dropped` (with a note naming the old hash) and build that step
+  afresh at a new nonce. A dropped send moved nothing.
+
+A receipt, or a node that knows the transaction (pending or mined), clears the suspicion at any
+point, and the bytes are settled or re-sent as they are. A read that fails is no verdict: the cycle
+stays held and the next tick tries again. A swap rebuilt after a drop is quoted again and never
+built at a quote of 0.
 
 **The claim mined but its amount could not be read.** The note then says `the claim mined but its
 amount could not be read from the hook's log (0x…); an operator must resolve cycle N`. The bot will

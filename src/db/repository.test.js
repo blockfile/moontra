@@ -275,3 +275,23 @@ test('failed legs lists a leg only while the latest step of that name in that cy
   assert.strictEqual(f[0].detail.error, 'still no route');
   await repo.finishCycle(id, { status: 'complete' });
 });
+
+// final fixes wave 2 R1: the first phase of a drop is a mark on the row, not a status
+
+test('markDropSuspect marks and clears a suspicion without touching the status; a suspect send is still unsettled', async () => {
+  const id = await repo.createCycle({ dryRun: false });
+  const key = { cycleId: id, leg: 'reward', step: 'transfer' };
+  await repo.recordSend({ ...key, status: 'sent', raw: '0x0d', hash: '0x' + '8'.repeat(64), nonce: 6, dryRun: false });
+  await repo.markDropSuspect(key, { at: '2026-11-29T12:00:00.000Z', count: 7, hash: '0x' + '8'.repeat(64) });
+  let s = await repo.findSend(key);
+  assert.strictEqual(s.status, 'sent');
+  assert.deepStrictEqual(s.drop_suspect, { at: '2026-11-29T12:00:00.000Z', count: 7, hash: '0x' + '8'.repeat(64) });
+  assert.ok((await repo.getUnsettledSends()).some((x) => x.cycle_id === id), 'still held until a drop is confirmed');
+  await repo.markDropSuspect(key, null);
+  s = await repo.findSend(key);
+  assert.strictEqual(s.drop_suspect, undefined);
+  assert.strictEqual(s.status, 'sent');
+  assert.deepStrictEqual((await repo.getSends({ cycleId: id, leg: 'reward' })).map((r) => r.step), ['transfer']);
+  await repo.recordSend({ ...key, status: 'mined', dryRun: false });
+  await repo.finishCycle(id, { status: 'complete' });
+});
