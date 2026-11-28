@@ -130,7 +130,7 @@ rows are marked and the public API never serves them.
   keep each distribution above the 1% parking rule): a cycle runs only if the claimable amount
   clears the threshold.
 - **Modes** (`TRIGGER_MODE`): `accumulation` (claimable worth at least `CLAIM_EVERY_USD`; holds if
-  the price is unavailable), `token` (at least `CLAIM_EVERY_TOKEN` MONTRA), `interval` (whatever
+  the price is unavailable), `token` (at least `CLAIM_EVERY_TOKENS` MONTRA), `interval` (whatever
   has accrued, above zero).
 - Both schedules equal collapse into one task, as in `artificialneko-api`.
 
@@ -188,6 +188,14 @@ known). Only rows with a real transaction hash are served.
 - `npm run check`: a read-only preflight (registry, trust checks, recipient verdict, claimable
   against the threshold, gas, allowances, the gas route's quote). Sends nothing.
 - `node scripts/claimable.js 0xTOKEN`: the same claimable and recipient answer with no key at all.
+- `node scripts/recover.js --cycle <id> --leg reward|burn|gas|dev [--confirm]`: re-runs one failed
+  leg of a finished cycle with the share it recorded (added in planning: without it a failed
+  holders' leg would leave the 70% in the dev wallet with no tool to send it on).
+
+`/stats` keeps artificialneko-api's keys except the NVDA- and pons-named ones (`nvdaClaimable`,
+`nvdaClaimableUsd`, `nvdaClaimTrigger`, `nvdaRewarded`, `ketDistributed`, `sweeps`,
+`pendingSweepUsd`); the claimable figures are served as `claimable`, `claimableUsd`,
+`claimTrigger`, and `rewardSymbol` says what holders are paid in.
 
 ## 7. Safety
 
