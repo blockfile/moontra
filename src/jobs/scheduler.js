@@ -165,8 +165,9 @@ function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readCl
 
   // An unfinished cycle is settled and resumed first; a new one never starts beside it, nor
   // beside a recovery's send that may have gone out (its nonce is not ours to take).
-  async function runGuarded() {
-    await cycle.resumeUnfinished();
+  // `resumed`: this tick already resumed, under the same run flag.
+  async function runGuarded({ resumed = false } = {}) {
+    if (!resumed) await cycle.resumeUnfinished();
     const reason = await holdReason(repo);
     if (reason) return { held: true, reason };
     const c = await cycle.run();
@@ -175,11 +176,31 @@ function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readCl
     return { cycle: c };
   }
 
+  // Something an earlier run left: an unfinished cycle, or a recovery's send that may have gone out.
+  async function pendingWork() {
+    if ((await repo.getUnfinishedCycles()).length) return true;
+    return (await repo.getOrphanedSends()).length > 0;
+  }
+
+  async function resumeHeld() {
+    try { await cycle.resumeUnfinished(); } catch (err) { warn(`resuming unfinished cycles failed: ${err.message}`); }
+  }
+
   async function pollOnce(trigger, { mayFire = true } = {}) {
     if (state.paused) return { ran: false, reason: 'paused' };
     if (mayFire && state.isRunning) { log(`${trigger} tick skipped — a cycle is already running`); return { ran: false, reason: 'cycle already running' }; }
     if (mayFire) state.isRunning = true;
     try {
+      // Every tick (gauge or trigger) settles and resumes what an earlier run left, before anything
+      // else, so a held cycle never waits for the trigger gate or a restart. A gauge tick takes the
+      // run flag for it, and only when no run is in progress; it never starts a new cycle.
+      let resumed = false;
+      if (mayFire) {
+        if (await pendingWork()) { await resumeHeld(); resumed = true; }
+      } else if (!state.isRunning && (await pendingWork()) && !state.isRunning) {
+        state.isRunning = true;
+        try { await resumeHeld(); } finally { state.isRunning = false; }
+      }
       const claimable = await getClaimable();
       state.lastClaimable = claimable;
       let priceUsd = null;
@@ -201,7 +222,7 @@ function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readCl
       }
       if (!mayFire) return { ran: false, claimable, usd: gate.usd, reason: `${gate.reason} — waiting for the next trigger window` };
       state.lastRunAt = new Date().toISOString();
-      const r = await runGuarded();
+      const r = await runGuarded({ resumed });
       if (r.held) { await recordGauge({ status: 'collecting' }); return { ran: false, claimable, usd: gate.usd, reason: r.reason }; }
       return { ran: true, claimable, usd: gate.usd, cycle: r.cycle };
     } finally {

@@ -167,10 +167,12 @@ its way (`another send may still be on its way (cycle 14 buyback/swap); wait for
 retry signed beside a held send could take that send's nonce.
 
 A cycle can also sit unfinished, with status `running`. That means a send may have gone out and the
-bot could not tell. It does not fail the cycle, because the money may have moved; instead the next
-start settles that send (a receipt, or the identical signed bytes re-sent, never re-signed) and
-resumes the cycle from its first leg that is not finished. The scheduler does not start a new cycle
-while one is unfinished. If a retry's send may have gone out, run the same recovery again to settle
+bot could not tell. It does not fail the cycle, because the money may have moved; instead the bot
+settles that send (a receipt, or the identical signed bytes re-sent, never re-signed) and resumes
+the cycle from its first leg that is not finished. It tries on every poll tick (every minute with
+the default `POLL_SCHEDULE`), whether or not the trigger would fire, and at start. The scheduler
+does not start a new cycle while one is unfinished, and a cycle that stays held records a repeated
+error once, not once a tick. If a retry's send may have gone out, run the same recovery again to settle
 it; until then no new cycle starts either (`a recovery's send may have gone out (cycle 12
 buyback/swap#2); run the same recovery again to settle it`).
 

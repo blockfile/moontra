@@ -140,16 +140,17 @@ test('a cycle that distributed NOTHING does not move the marker', () => {
 // the scheduler
 
 function harness({ claimable = 10n ** 18n, price = 30, unfinished = [], orphans = [], over = {} } = {}) {
-  const gauges = []; const runs = [];
+  const gauges = []; const runs = []; const resumes = [];
   const config = { tokenAddress: '0x7a11000000000000000000000000000000007a11', quoteDecimals: 18, quoteSymbol: 'MONTRA',
     triggerMode: 'accumulation', claimEveryUsd: 25, claimEveryTokens: 1000, pollSchedule: '* * * * *', triggerSchedule: '0 * * * *', ...over };
   const repo = { setDistributionState: async (p) => gauges.push(p), getUnfinishedCycles: async () => unfinished, getOrphanedSends: async () => orphans };
   const cycle = {
-    getLaunch: async () => ({}), checkRecipient: async () => ({ ok: true }), resumeUnfinished: async () => [],
+    getLaunch: async () => ({}), checkRecipient: async () => ({ ok: true }),
+    resumeUnfinished: async () => { resumes.push(s.getState().isRunning); return []; },
     run: async () => { runs.push(1); return { id: 9, status: 'complete', quote_distributed: 0.7, finished_at: '2026-11-28T00:00:00.000Z' }; },
   };
   const s = createRewardScheduler({ config, repo, cycle, chain: {}, getPriceUsd: async () => { if (price === null) throw new Error('down'); return price; }, readClaimable: async () => claimable, log: () => {}, warn: () => {} });
-  return { s, gauges, runs, cycle };
+  return { s, gauges, runs, cycle, resumes };
 }
 
 test('a trigger tick over the threshold runs a cycle and marks the gauge distributed', async () => {
@@ -255,4 +256,55 @@ test("C1: a trigger tick over the threshold holds while a recovery's send may ha
   assert.equal(r.ran, false);
   assert.equal(r.reason, ORPHAN_REASON);
   assert.equal(runs.length, 0);
+});
+
+// final fixes I1: a held cycle is resumed on every tick, not only when the trigger gate fires
+
+test('I1: a held cycle is resumed on a gauge tick with the gate closed, under the run flag, and no cycle starts', async () => {
+  const { s, runs, resumes } = harness({ unfinished: [{ id: 3 }], price: 1 }); // $1 < $25
+  const r = await s.pollOnce('gauge', { mayFire: false });
+  assert.deepEqual(resumes, [true], 'resumed once, holding the run flag');
+  assert.equal(runs.length, 0);
+  assert.equal(r.ran, false);
+  assert.equal(s.getState().isRunning, false, 'the flag is released');
+});
+
+test('I1: a held cycle is resumed on a trigger tick whose gate holds (the reviewer probe P3)', async () => {
+  const { s, runs, resumes } = harness({ unfinished: [{ id: 3 }], price: 1 });
+  const r = await s.pollOnce('trigger', { mayFire: true });
+  assert.match(r.reason, /below the accumulation threshold/);
+  assert.equal(resumes.length, 1);
+  assert.equal(runs.length, 0);
+});
+
+test('I1: a trigger tick that fires resumes once, not twice, then holds', async () => {
+  const { s, runs, resumes } = harness({ unfinished: [{ id: 3 }] });
+  const r = await s.pollOnce('trigger', { mayFire: true });
+  assert.equal(resumes.length, 1);
+  assert.equal(r.ran, false);
+  assert.match(r.reason, /unfinished/);
+  assert.equal(runs.length, 0);
+});
+
+test('I1: an orphaned recovery send also takes a tick to the resume step', async () => {
+  const { s, resumes } = harness({ orphans: ORPHAN, price: 1 });
+  await s.pollOnce('gauge', { mayFire: false });
+  assert.equal(resumes.length, 1);
+});
+
+test('I1: a gauge tick with nothing held, or while a run is in progress, resumes nothing', async () => {
+  const idle = harness({ price: 1 });
+  await idle.s.pollOnce('gauge', { mayFire: false });
+  assert.equal(idle.resumes.length, 0);
+  const { s, cycle, resumes } = harness({ unfinished: [{ id: 3 }] });
+  let release;
+  const held = new Promise((r) => { release = r; });
+  cycle.resumeUnfinished = async () => { resumes.push(s.getState().isRunning); await held; return []; };
+  const running = s.triggerNow();
+  await new Promise((r) => setImmediate(r));
+  const before = resumes.length;
+  await s.pollOnce('gauge', { mayFire: false });
+  assert.equal(resumes.length, before, 'a run in progress owns the resume');
+  release();
+  await running;
 });

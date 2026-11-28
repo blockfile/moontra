@@ -189,6 +189,15 @@ function createCycle({ config, repo, chain, log = (m) => console.log(`[moontra-b
   }
   const claimStarted = async (id) => (await claimState(id)).started;
 
+  // A held cycle is tried again every tick; an error that repeats the cycle's last error step is
+  // not recorded again, so a cycle waiting for an operator does not grow a step a minute.
+  async function recordError(id, detail) {
+    const c = await repo.getCycleWithSteps(id);
+    const last = ((c && c.steps) || []).filter((s) => s.name === 'error').pop();
+    if (last && last.detail && last.detail.message === detail.message) return;
+    await repo.addStep({ cycleId: id, name: 'error', status: 'failed', detail });
+  }
+
   async function run({ resumeId = null } = {}) {
     const id = resumeId ?? (await repo.createCycle({ dryRun: chain.dryRun }));
     try {
@@ -235,18 +244,18 @@ function createCycle({ config, repo, chain, log = (m) => console.log(`[moontra-b
       return out;
     } catch (err) {
       if (err && err.maybeSent) {
-        await repo.addStep({ cycleId: id, name: 'error', status: 'failed', detail: { message: err.message, unsettled: true, hash: err.hash || null } });
-        await repo.updateCycle(id, { note: `waiting on a send that may have gone out (${err.hash || 'hash unknown'}); the cycle resumes once it settles` });
+        await recordError(id, { message: err.message, unsettled: true, hash: err.hash || null });
+        await repo.updateCycle(id, { note: `waiting on a send that may have gone out (${err.hash || 'hash unknown'}); the bot checks it again on every poll tick and at start, and resumes the cycle once it settles` });
         warn(`cycle ${id} unfinished: ${err.message}`);
         return repo.getCycleWithSteps(id);
       }
-      await repo.addStep({ cycleId: id, name: 'error', status: 'failed', detail: { message: err.message } });
+      await recordError(id, { message: err.message });
       const cs = await claimState(id);
       if (cs.started) {
         const unreadable = !cs.hasStep && cs.row && cs.row.status === 'mined' && /CreatorFeesClaimed/.test(err.message);
         await repo.updateCycle(id, { note: unreadable
           ? `the claim mined but its amount could not be read from the hook's log (${cs.row.hash}); an operator must resolve cycle ${id}`
-          : `stopped after the claim: ${err.message}; the cycle resumes on the next tick or restart` });
+          : `stopped after the claim: ${err.message}; the bot resumes the cycle on every poll tick and at start` });
         warn(`cycle ${id} unfinished, stopped after the claim: ${err.message}`);
         return repo.getCycleWithSteps(id);
       }

@@ -477,3 +477,32 @@ test('C1: a dropped claim whose rebuild fails before sending moved nothing: the 
   assert.equal((await repo.findSend({ cycleId: c1.id, leg: 'claim', step: 'claim' })).status, 'dropped');
   assert.equal(world.sent.filter((s) => s.tx.to === A.hook).length, 0);
 });
+
+// ---- final fixes I1: a cycle held for an operator does not grow an error step every tick ----
+test('I1: a permanently held cycle resumed many times keeps one error step', async () => {
+  const world = montraWorld({ wallet: wallet.address, claimable: 1000n * E });
+  world.setBalance(A.montra, wallet.address, 0n);
+  const strip = { eth_getTransactionReceipt: async (p, next) => { const r = await next(); return r && { ...r, logs: r.logs.filter((l) => l.address.toLowerCase() !== A.hook.toLowerCase()) }; } };
+  const p = setupWith({ world, handlers: strip });
+  const c = await p.cycle.run();
+  assert.equal(c.status, 'running');
+  for (let i = 0; i < 4; i += 1) assert.equal(byId(await p.cycle.resumeUnfinished(), c.id).status, 'running');
+  const after = await repo.getCycleWithSteps(c.id);
+  assert.equal(after.steps.filter((s) => s.name === 'error').length, 1);
+  assert.match(after.note, /an operator must resolve cycle/);
+  await repo.finishCycle(c.id, { status: 'failed', error: 'test cleanup' });
+});
+
+test('I1: a held send that stays held does not grow an error step per resume; each distinct error is kept once', async () => {
+  let hold = true;
+  const { world, cycle } = setup({ world: { onSend: (rec) => (hold && rec.tx.to === A.router ? { receipt: false } : null) } });
+  const c = await cycle.run();
+  assert.equal(c.status, 'running');
+  for (let i = 0; i < 3; i += 1) await cycle.resumeUnfinished();
+  const errors = (await repo.getCycleWithSteps(c.id)).steps.filter((s) => s.name === 'error');
+  assert.equal(new Set(errors.map((e) => e.detail.message)).size, errors.length, 'no error step repeats the one before it');
+  assert.ok(errors.length <= 2, `held swap grew ${errors.length} error steps`);
+  hold = false;
+  world.land(world.sent.find((s) => s.tx.to === A.router).hash);
+  assert.equal(byId(await cycle.resumeUnfinished(), c.id).status, 'complete');
+});
