@@ -1,5 +1,6 @@
 'use strict';
 
+const os = require('os');
 const { getDb } = require('./index');
 
 const NO_ID = { projection: { _id: 0 } };
@@ -369,6 +370,35 @@ async function getDistributionState() {
   return db.collection('state').findOne({ _id: 'distribution' }, { projection: { _id: 0 } });
 }
 
+/**
+ * The single-bot lease. True when the lock was absent, expired, or already `owner`'s (it is then
+ * renewed for `ttlMs`); false while another live owner holds it. One atomic upsert: when the
+ * filter matches nothing, the upsert's insert collides on `_id` with the other owner's live doc.
+ * `now`, `host` and `pid` are for tests.
+ */
+async function acquireBotLock(owner, ttlMs, { now = new Date(), host = os.hostname(), pid = process.pid } = {}) {
+  try {
+    await getDb().collection('state').findOneAndUpdate(
+      { _id: 'bot-lock', $or: [{ owner }, { expiresAt: { $lt: now } }] },
+      { $set: { owner, host, pid, expiresAt: new Date(now.getTime() + ttlMs), renewedAt: now } },
+      { upsert: true }
+    );
+    return true;
+  } catch (err) {
+    if (err && err.code === 11000) return false;
+    throw err;
+  }
+}
+
+/** Deletes the lock only if `owner` holds it. */
+async function releaseBotLock(owner) {
+  await getDb().collection('state').deleteOne({ _id: 'bot-lock', owner });
+}
+
+async function getBotLock() {
+  return getDb().collection('state').findOne({ _id: 'bot-lock' }, { projection: { _id: 0 } });
+}
+
 module.exports = {
   REAL_TX_HASH,
   createCycle,
@@ -392,4 +422,7 @@ module.exports = {
   getBurnPage,
   setDistributionState,
   getDistributionState,
+  acquireBotLock,
+  releaseBotLock,
+  getBotLock,
 };

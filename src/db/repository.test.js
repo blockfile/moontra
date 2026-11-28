@@ -213,3 +213,46 @@ test('orphaned sends are unsettled sends whose cycle is no longer running (a rec
   }
   await repo.finishCycle(running, { status: 'complete' });
 });
+
+// final fixes I2: one live bot per database and wallet
+
+test('the bot lock: acquire when absent, renew while ours, refuse while another owner holds it', async () => {
+  const t0 = new Date('2026-11-29T10:00:00.000Z');
+  assert.strictEqual(await repo.acquireBotLock('aaa', 180000, { now: t0, host: 'h1', pid: 11 }), true);
+  let l = await repo.getBotLock();
+  assert.strictEqual(l.owner, 'aaa');
+  assert.strictEqual(l.host, 'h1');
+  assert.strictEqual(l.pid, 11);
+  assert.strictEqual(new Date(l.expiresAt).toISOString(), '2026-11-29T10:03:00.000Z');
+  const t1 = new Date('2026-11-29T10:01:00.000Z');
+  assert.strictEqual(await repo.acquireBotLock('aaa', 180000, { now: t1, host: 'h1', pid: 11 }), true, 'renewed');
+  l = await repo.getBotLock();
+  assert.strictEqual(new Date(l.expiresAt).toISOString(), '2026-11-29T10:04:00.000Z');
+  assert.strictEqual(await repo.acquireBotLock('bbb', 180000, { now: t1, host: 'h2', pid: 22 }), false, 'held by aaa');
+  assert.strictEqual((await repo.getBotLock()).owner, 'aaa');
+  await repo.releaseBotLock('bbb'); // not bbb's to release
+  assert.strictEqual((await repo.getBotLock()).owner, 'aaa');
+  await repo.releaseBotLock('aaa');
+  assert.strictEqual(await repo.getBotLock(), null);
+});
+
+test('the bot lock: an expired lock is taken by another owner, and the old owner cannot renew it', async () => {
+  const t0 = new Date('2026-11-29T11:00:00.000Z');
+  assert.strictEqual(await repo.acquireBotLock('old', 180000, { now: t0, host: 'h1', pid: 1 }), true);
+  const late = new Date('2026-11-29T11:03:00.001Z'); // one ms past the TTL
+  assert.strictEqual(await repo.acquireBotLock('new', 180000, { now: late, host: 'h2', pid: 2 }), true, 'stolen after expiry');
+  const l = await repo.getBotLock();
+  assert.strictEqual(l.owner, 'new');
+  assert.strictEqual(l.host, 'h2');
+  assert.strictEqual(await repo.acquireBotLock('old', 180000, { now: late, host: 'h1', pid: 1 }), false, 'the old owner lost it');
+  await repo.releaseBotLock('new');
+});
+
+test('the bot lock defaults to this host and pid and the current time', async () => {
+  assert.strictEqual(await repo.acquireBotLock('ccc', 60000), true);
+  const l = await repo.getBotLock();
+  assert.strictEqual(l.host, require('os').hostname());
+  assert.strictEqual(l.pid, process.pid);
+  assert.ok(new Date(l.expiresAt).getTime() > Date.now());
+  await repo.releaseBotLock('ccc');
+});

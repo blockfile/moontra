@@ -308,3 +308,73 @@ test('I1: a gauge tick with nothing held, or while a run is in progress, resumes
   release();
   await running;
 });
+
+// final fixes I2: the scheduler renews the single-bot lock on every tick and, once it is lost,
+// stops and refuses every send path until restarted
+
+function lockHarness(renew) {
+  const h = harness({ unfinished: [] });
+  const stops = [];
+  const cronLib = { schedule: () => ({ stop: () => stops.push(1) }) };
+  const renewals = [];
+  const s = createRewardScheduler({
+    config: { tokenAddress: '0x7a11000000000000000000000000000000007a11', quoteDecimals: 18, quoteSymbol: 'MONTRA', triggerMode: 'accumulation', claimEveryUsd: 25, claimEveryTokens: 1000, pollSchedule: '* * * * *', triggerSchedule: '0 * * * *' },
+    repo: { setDistributionState: async () => {}, getUnfinishedCycles: async () => [], getOrphanedSends: async () => [] },
+    cycle: h.cycle, chain: {}, getPriceUsd: async () => 30, readClaimable: async () => 10n ** 18n, cronLib,
+    renewLock: async () => { renewals.push(1); return renew(); }, log: () => {}, warn: () => {},
+  });
+  return { s, runs: h.runs, stops, renewals };
+}
+
+test('I2: every tick renews the lock, gauge, trigger and paused alike', async () => {
+  const { s, renewals, runs } = lockHarness(() => true);
+  await s.pollOnce('gauge', { mayFire: false });
+  await s.pollOnce('trigger', { mayFire: true });
+  s.pause();
+  await s.pollOnce('trigger', { mayFire: true });
+  assert.equal(renewals.length, 3);
+  assert.equal(runs.length, 1);
+});
+
+test('I2: a lost lock stops the scheduler and refuses the tick, POST /run and recovery until restarted', async () => {
+  let ours = true;
+  const { s, runs, stops } = lockHarness(() => ours);
+  s.start();
+  ours = false;
+  const r = await s.pollOnce('trigger', { mayFire: true });
+  assert.equal(r.ran, false);
+  assert.match(r.reason, /lost its lock/);
+  assert.equal(stops.length, 2, 'both cron tasks stopped');
+  assert.match(s.getState().lockLost, /lost its lock/);
+  ours = true; // even if the lock looks free again, a bot that lost it stays refused
+  assert.match((await s.pollOnce('trigger', { mayFire: true })).reason, /lost its lock/);
+  const run = await s.triggerNow();
+  assert.equal(run.skipped, true);
+  assert.match(run.reason, /lost its lock/);
+  let called = 0;
+  const ex = await s.exclusive(async () => { called += 1; });
+  assert.equal(ex.skipped, true);
+  assert.match(ex.reason, /lost its lock/);
+  assert.equal(called, 0);
+  assert.equal(runs.length, 0);
+});
+
+test('I2: a renewal that errors sends nothing this tick, but is not a lost lock', async () => {
+  let fail = true;
+  const { s, runs } = lockHarness(() => { if (fail) throw new Error('mongo down'); return true; });
+  const r = await s.pollOnce('trigger', { mayFire: true });
+  assert.equal(r.ran, false);
+  assert.match(r.reason, /could not renew the bot lock/);
+  assert.equal(runs.length, 0);
+  assert.equal(s.getState().lockLost, null);
+  fail = false;
+  assert.equal((await s.pollOnce('trigger', { mayFire: true })).ran, true);
+});
+
+test('I2: POST /run and recovery renew the lock before they send', async () => {
+  const { s, renewals, runs } = lockHarness(() => true);
+  await s.triggerNow();
+  await s.exclusive(async () => 'ok');
+  assert.equal(renewals.length, 2);
+  assert.equal(runs.length, 1);
+});

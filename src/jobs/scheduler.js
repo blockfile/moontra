@@ -147,9 +147,32 @@ async function holdReason(repo) {
   return orphan ? orphanReason(orphan) : null;
 }
 
-function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readClaimable, cronLib = cron, log = (m) => console.log(`[moontra-bot] ${m}`), warn = (m) => console.warn(`[moontra-bot] ${m}`) }) {
+const LOCK_LOST = 'this bot lost its lock to another moontra bot; it sends nothing until it is restarted';
+
+// renewLock: async () => boolean, renewing the single-bot lock (repo.acquireBotLock); true while
+// it is ours. Without one (tests) the lock is taken as held.
+function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readClaimable, renewLock = null, cronLib = cron, log = (m) => console.log(`[moontra-bot] ${m}`), warn = (m) => console.warn(`[moontra-bot] ${m}`) }) {
   const readRaw = readClaimable || ((launch) => claimableRaw(chain, launch));
-  const state = { tasks: [], paused: false, isRunning: false, lastRunAt: null, lastResult: null, lastClaimable: null, lastPriceUsd: null, lastClaimableUsd: null, lastTrigger: null, startedAt: null };
+  const state = { tasks: [], paused: false, isRunning: false, lastRunAt: null, lastResult: null, lastClaimable: null, lastPriceUsd: null, lastClaimableUsd: null, lastTrigger: null, startedAt: null, lockLost: null };
+
+  // Renews the lock; null while it is ours, else why nothing may be sent now. A renewal that
+  // errors refuses this one attempt; a lock another bot holds is lost for good: the scheduler stops
+  // and every send path refuses until this process is restarted.
+  async function keepLock() {
+    if (state.lockLost) return state.lockLost;
+    if (!renewLock) return null;
+    let ours;
+    try { ours = await renewLock(); } catch (err) {
+      const reason = `could not renew the bot lock (${err.message}); nothing is sent until it renews`;
+      warn(reason);
+      return reason;
+    }
+    if (ours) return null;
+    state.lockLost = LOCK_LOST;
+    stop();
+    warn(`LOCK LOST — ${LOCK_LOST}. The schedule is stopped and POST /run and /recover refuse. Stop the other bot, then restart this one.`);
+    return state.lockLost;
+  }
 
   async function getClaimable() {
     if (!config.tokenAddress) return 0;
@@ -167,6 +190,7 @@ function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readCl
   // beside a recovery's send that may have gone out (its nonce is not ours to take).
   // `resumed`: this tick already resumed, under the same run flag.
   async function runGuarded({ resumed = false } = {}) {
+    if (state.lockLost) return { held: true, reason: state.lockLost };
     if (!resumed) await cycle.resumeUnfinished();
     const reason = await holdReason(repo);
     if (reason) return { held: true, reason };
@@ -187,6 +211,8 @@ function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readCl
   }
 
   async function pollOnce(trigger, { mayFire = true } = {}) {
+    const lockProblem = await keepLock(); // every tick, paused or not, renews the lock
+    if (lockProblem) return { ran: false, reason: lockProblem };
     if (state.paused) return { ran: false, reason: 'paused' };
     if (mayFire && state.isRunning) { log(`${trigger} tick skipped — a cycle is already running`); return { ran: false, reason: 'cycle already running' }; }
     if (mayFire) state.isRunning = true;
@@ -232,9 +258,12 @@ function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readCl
 
   // POST /run: no gate and no pause check, as in artificialneko-api.
   async function triggerNow() {
+    if (state.lockLost) return { skipped: true, reason: state.lockLost };
     if (state.isRunning) return { skipped: true, reason: 'cycle already running' };
     state.isRunning = true;
     try {
+      const lockProblem = await keepLock(); // under the run flag, so nothing else starts meanwhile
+      if (lockProblem) return { skipped: true, reason: lockProblem };
       state.lastRunAt = new Date().toISOString();
       await recordGauge({ status: 'distributing' });
       const r = await runGuarded();
@@ -251,12 +280,12 @@ function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readCl
       claimEveryUsd: config.claimEveryUsd, claimEveryTokens: config.claimEveryTokens,
       paused: state.paused, isRunning: state.isRunning, lastRunAt: state.lastRunAt, lastResult: state.lastResult,
       lastClaimable: state.lastClaimable, lastPriceUsd: state.lastPriceUsd, lastClaimableUsd: state.lastClaimableUsd,
-      lastTrigger: state.lastTrigger, startedAt: state.startedAt,
+      lastTrigger: state.lastTrigger, startedAt: state.startedAt, lockLost: state.lockLost,
     };
   }
 
   function start() {
-    if (state.tasks.length) return getState();
+    if (state.tasks.length || state.lockLost) return getState();
     const plan = planTasks({ pollSchedule: config.pollSchedule, triggerSchedule: config.triggerSchedule });
     state.startedAt = new Date().toISOString();
     state.tasks = plan.map((t) => cronLib.schedule(t.schedule, () => pollOnce(t.trigger, { mayFire: t.mayFire }).catch((err) => warn(`tick failed: ${err.message}`))));
@@ -269,9 +298,14 @@ function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readCl
 
   // Anything else that sends from the wallet (a leg recovery) runs under the cycle's run flag.
   async function exclusive(fn) {
+    if (state.lockLost) return { skipped: true, reason: state.lockLost };
     if (state.isRunning) return { skipped: true, reason: 'cycle already running' };
     state.isRunning = true;
-    try { return await fn(); } finally { state.isRunning = false; }
+    try {
+      const lockProblem = await keepLock();
+      if (lockProblem) return { skipped: true, reason: lockProblem };
+      return await fn();
+    } finally { state.isRunning = false; }
   }
 
   return { start, stop, pause, resume, triggerNow, pollOnce, getState, exclusive };
