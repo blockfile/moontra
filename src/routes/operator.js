@@ -15,7 +15,7 @@ const toNum = (raw, decimals) => (raw === null || raw === undefined ? null : Num
 function buildStatus({
   config, scheduler = null, feeCheck = null, walletAddress = null, ephemeral = null,
   hype = null, montra = null, claimable = null, priceUsd = null, launch = null, problems = null,
-  unfinished = null, unsettled = null, failedLegs = null,
+  unfinished = null, unsettled = null, failedLegs = null, lastCycle = null,
 }) {
   const claimableQuote = toNum(claimable, config.quoteDecimals);
   const price = typeof priceUsd === 'number' && Number.isFinite(priceUsd) ? priceUsd : null;
@@ -55,6 +55,10 @@ function buildStatus({
       : null,
     unfinishedCycles: (unfinished || []).map((c) => c.id),
     unsettledSends: (unsettled || []).length,
+    lastCycle: lastCycle
+      ? { id: lastCycle.id, status: lastCycle.status, note: lastCycle.note ?? null, error: lastCycle.error ?? null, finished_at: lastCycle.finished_at ?? null }
+      : null,
+    // A leg whose latest attempt failed (repo.getFailedLegs): a recovered leg is not listed.
     failedLegs: (failedLegs || []).map((s) => ({
       cycleId: s.cycle_id,
       leg: s.name,
@@ -75,7 +79,7 @@ function createOperatorRouter({ config, scheduler, cycle, chain, repo, getPriceU
     try {
       const wallet = chain.wallet;
       const launch = config.tokenAddress ? await attempt(() => cycle.getLaunch()) : null;
-      const [hype, montra, claimable, priceUsd, unfinished, unsettled, failedLegs, problems] = await Promise.all([
+      const [hype, montra, claimable, priceUsd, unfinished, unsettled, failedLegs, lastCycle, problems] = await Promise.all([
         attempt(() => hypeBalance(chain)),
         attempt(() => tokenBalance(chain, config.quoteAddress)),
         launch ? attempt(() => claimableRaw(chain, launch)) : null,
@@ -83,12 +87,13 @@ function createOperatorRouter({ config, scheduler, cycle, chain, repo, getPriceU
         attempt(() => repo.getUnfinishedCycles()),
         attempt(() => repo.getUnsettledSends()),
         attempt(() => repo.getFailedLegs()),
+        attempt(() => repo.getLastCycle()),
         launch ? attempt(() => trustProblems(chain, launch)) : null,
       ]);
       res.json(buildStatus({
         config, scheduler, feeCheck: cycle.lastFeeCheck(),
         walletAddress: wallet.address, ephemeral: config.walletIsEphemeral,
-        hype, montra, claimable, priceUsd, launch, problems, unfinished, unsettled, failedLegs,
+        hype, montra, claimable, priceUsd, launch, problems, unfinished, unsettled, failedLegs, lastCycle,
       }));
     } catch (err) { next(err); }
   });

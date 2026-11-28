@@ -4,7 +4,7 @@ const { latestBlock, callView } = require('../montra/call');
 const { buildApprove } = require('../montra/trade');
 const { PERMIT2, MAX_UINT160, gasPath, encodeExactIn, buildExecute, quoteRoute } = require('../montra/universal');
 const { allowance, hypeBalance } = require('./balances');
-const { runStep } = require('./steps');
+const { runStep, refuseZeroQuote } = require('./steps');
 
 const PERMIT_FOR_SEC = 30 * 24 * 3600; // a month; renewed when under a day remains
 const RENEW_UNDER_SEC = 24 * 3600;
@@ -20,9 +20,10 @@ async function sellForGas(ctx, { cycleId, launch, amount, suffix = '', ignoreCei
   const montra = config.quoteAddress;
   const path = gasPath(launch.montraPool, { fee: config.gasPoolFee, tickSpacing: config.gasPoolTickSpacing });
   const expectedOut = await quoteRoute(ctx.read, quoter, { currencyIn: montra, path, amountIn: amount });
+  await refuseZeroQuote(ctx, { cycleId, leg: 'gas', step: `swap${suffix}` }, expectedOut);
   const slippageBps = Math.round(config.slippagePct * 100);
   const minOut = (expectedOut * BigInt(10000 - slippageBps)) / 10000n;
-  const { timestamp } = await latestBlock(ctx.read);
+  const { timestamp } = await latestBlock(ctx.read); // the Permit2 expiry counts from this read
 
   const erc20 = await runStep(ctx, {
     cycleId, leg: 'gas', step: `approve-permit2${suffix}`, kind: 'approval', cap: 100000n,
@@ -39,7 +40,12 @@ async function sellForGas(ctx, { cycleId, launch, amount, suffix = '', ignoreCei
   const swapInput = encodeExactIn({ currencyIn: montra, path, amountIn: amount, minOut, currencyOut: ZeroAddress });
   const swap = await runStep(ctx, {
     cycleId, leg: 'gas', step: `swap${suffix}`, kind: 'trade', cap: 600000n,
-    build: async () => buildExecute({ universalRouter, swapInput, deadline: BigInt(timestamp + 300) }),
+    // The block is read again right before the swap is built: the approvals may have taken
+    // minutes, and a deadline from the first read could already be close.
+    build: async () => {
+      const { timestamp: now } = await latestBlock(ctx.read);
+      return buildExecute({ universalRouter, swapInput, deadline: BigInt(now + 300) });
+    },
   });
   return { skipped: false, amountIn: amount, expectedOut, minOut, swap, approvals: { erc20, permit2: p2 } };
 }

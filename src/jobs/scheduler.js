@@ -211,10 +211,36 @@ function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readCl
     try { await cycle.resumeUnfinished(); } catch (err) { warn(`resuming unfinished cycles failed: ${err.message}`); }
   }
 
+  // Reads the claimable (re-checking the fee recipient) and its price, and writes the gauge.
+  // `mayFire`: this tick may pay, so a gate that fires shows 'distributing' (a live payout only).
+  async function readGauge(mayFire) {
+    const claimable = await getClaimable();
+    state.lastClaimable = claimable;
+    let priceUsd = null;
+    try { priceUsd = await getPriceUsd(); } catch (err) { warn(`${config.quoteSymbol} price unavailable: ${err.message}`); }
+    state.lastPriceUsd = priceUsd;
+    const gate = shouldFire({ claimableQuote: claimable, priceUsd, triggerMode: config.triggerMode, claimEveryUsd: config.claimEveryUsd, claimEveryTokens: config.claimEveryTokens, symbol: config.quoteSymbol });
+    state.lastClaimableUsd = gate.usd;
+    const priced = typeof priceUsd === 'number' && Number.isFinite(priceUsd) && priceUsd > 0;
+    const t = gaugeThreshold({ triggerMode: config.triggerMode, claimEveryUsd: config.claimEveryUsd, claimEveryTokens: config.claimEveryTokens, priceUsd });
+    await recordGauge({
+      collectedQuote: claimable, collectedUsd: priced ? claimable * priceUsd : gate.usd, priceUsd,
+      thresholdUsd: t.thresholdUsd, thresholdQuote: t.thresholdQuote, triggerMode: config.triggerMode,
+      // The claimable is real chain data in every mode; 'distributing' is shown only for a live payout.
+      status: gate.fire && mayFire && !config.dryRun ? 'distributing' : 'collecting',
+    });
+    return { claimable, gate };
+  }
+
   async function pollOnce(trigger, { mayFire = true } = {}) {
     const lockProblem = await keepLock(); // every tick, paused or not, renews the lock
     if (lockProblem) return { ran: false, reason: lockProblem };
-    if (state.paused) return { ran: false, reason: 'paused' };
+    if (state.paused) {
+      // Paused: the gauge and the recipient check go on (a stolen fee stream still shows within a
+      // minute); nothing fires and nothing is resumed.
+      const { claimable, gate } = await readGauge(false);
+      return { ran: false, claimable, usd: gate.usd, reason: 'paused' };
+    }
     if (mayFire && state.isRunning) { log(`${trigger} tick skipped — a cycle is already running`); return { ran: false, reason: 'cycle already running' }; }
     if (mayFire) state.isRunning = true;
     try {
@@ -228,21 +254,7 @@ function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readCl
         state.isRunning = true;
         try { await resumeHeld(); } finally { state.isRunning = false; }
       }
-      const claimable = await getClaimable();
-      state.lastClaimable = claimable;
-      let priceUsd = null;
-      try { priceUsd = await getPriceUsd(); } catch (err) { warn(`${config.quoteSymbol} price unavailable: ${err.message}`); }
-      state.lastPriceUsd = priceUsd;
-      const gate = shouldFire({ claimableQuote: claimable, priceUsd, triggerMode: config.triggerMode, claimEveryUsd: config.claimEveryUsd, claimEveryTokens: config.claimEveryTokens, symbol: config.quoteSymbol });
-      state.lastClaimableUsd = gate.usd;
-      const priced = typeof priceUsd === 'number' && Number.isFinite(priceUsd) && priceUsd > 0;
-      const t = gaugeThreshold({ triggerMode: config.triggerMode, claimEveryUsd: config.claimEveryUsd, claimEveryTokens: config.claimEveryTokens, priceUsd });
-      await recordGauge({
-        collectedQuote: claimable, collectedUsd: priced ? claimable * priceUsd : gate.usd, priceUsd,
-        thresholdUsd: t.thresholdUsd, thresholdQuote: t.thresholdQuote, triggerMode: config.triggerMode,
-        // The claimable is real chain data in every mode; 'distributing' is shown only for a live payout.
-        status: gate.fire && mayFire && !config.dryRun ? 'distributing' : 'collecting',
-      });
+      const { claimable, gate } = await readGauge(mayFire);
       if (mayFire) state.lastTrigger = { at: new Date().toISOString(), fired: gate.fire, reason: gate.reason, usd: gate.usd };
       if (!gate.fire) {
         if (mayFire) log(`trigger tick held — ${gate.reason}`);

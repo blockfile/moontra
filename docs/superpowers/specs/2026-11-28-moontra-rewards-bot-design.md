@@ -156,7 +156,7 @@ hourly that is 48 a day. An account may send 10 a minute and 1,500 a day, 4 in f
 - **The plain KNTQ/HYPE pool** defaults to fee 3000, tick spacing 60, no hook (quoted read-only on
   2026-11-28 at block 12,214,722: 1,000 MONTRA → 0.259 HYPE through it). Configurable.
 - **Endpoints:** reads and sends `https://rpc.montramarkets.xyz` (`RPC_URL`); market data
-  `https://api.montramarkets.xyz` (`MONTRA_API_URL`). TLS verification is never turned off.
+  `https://api.montramarkets.xyz` (`MONTRA_API`). TLS verification is never turned off.
 
 ## 5. Public API (`server.js`)
 

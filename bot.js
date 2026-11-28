@@ -7,7 +7,7 @@ const repo = require('./src/db/repository');
 const { createChainContext } = require('./src/chain/context');
 const { trustProblems } = require('./src/chain/launch');
 const { createCycle } = require('./src/jobs/cycle');
-const { createRewardScheduler, holdReason } = require('./src/jobs/scheduler');
+const { createRewardScheduler, holdReason, planTasks } = require('./src/jobs/scheduler');
 const { getQuotePrice } = require('./src/services/montra');
 const { createOperatorRouter } = require('./src/routes/operator');
 
@@ -16,6 +16,8 @@ const warn = (m) => console.warn(`[moontra-bot] ${m}`);
 
 // The single-bot lease: renewed on every scheduler tick, so it outlives a tick gap of up to 3 minutes.
 const LOCK_TTL_MS = 180_000;
+// How long a shutdown waits for a run in progress (ecosystem.config.js gives pm2 a longer kill_timeout).
+const SHUTDOWN_WAIT_MS = 60_000;
 
 function buildApp(deps) {
   const app = express();
@@ -37,6 +39,40 @@ async function takeLock(store, owner, ttlMs = LOCK_TTL_MS) {
   throw new Error(`another moontra bot holds the lock (host ${held.host ?? 'unknown'}, pid ${held.pid ?? 'unknown'}) until ${until}; stop it first`);
 }
 
+// SIGINT/SIGTERM. Once only: a second signal waits on the first. The schedule stops at once; a run
+// in progress (a cycle, a resume, a recovery) gets up to waitMs to finish, so its sends are
+// settled rather than cut off; then the lock is released and the server and database closed.
+function createShutdown({ getScheduler, getServer, db: database, repo: store, owner, log: say = log, warn: alarm = warn,
+  exit = (code) => process.exit(code), sleep = (ms) => new Promise((r) => setTimeout(r, ms)), now = Date.now,
+  waitMs = SHUTDOWN_WAIT_MS, pollMs = 500, logEveryMs = 5000 }) {
+  let done = null;
+  return function shutdown(signal = 'shutdown') {
+    if (done) { say(`${signal}: already shutting down`); return done; }
+    done = (async () => {
+      say(`${signal}: stopping the schedule`);
+      const scheduler = getScheduler();
+      if (scheduler) scheduler.stop();
+      const running = () => Boolean(scheduler && scheduler.getState().isRunning);
+      const deadline = now() + waitMs;
+      let nextLog = now();
+      while (running() && now() < deadline) {
+        if (now() >= nextLog) {
+          say(`waiting for the run in progress to finish before exiting (${Math.ceil((deadline - now()) / 1000)} s left)`);
+          nextLog = now() + logEveryMs;
+        }
+        await sleep(pollMs);
+      }
+      if (running()) alarm(`a run is still in progress after ${Math.round(waitMs / 1000)} s; exiting anyway: its sends are on the ledger and the next start settles them`);
+      try { await store.releaseBotLock(owner); } catch (err) { alarm(`could not release the bot lock: ${err.message}`); }
+      const server = getServer();
+      if (server) server.close();
+      try { await database.close(); } catch (err) { alarm(`closing the database failed: ${err.message}`); }
+      exit(0);
+    })();
+    return done;
+  };
+}
+
 function listen(app, port) {
   return new Promise((resolve, reject) => {
     const server = app.listen(port, '127.0.0.1');
@@ -46,6 +82,9 @@ function listen(app, port) {
 }
 
 async function main() {
+  // A bad schedule refuses before anything reads the network or the database: a half-started bot
+  // that never fires is worse than one that does not start.
+  planTasks({ pollSchedule: config.pollSchedule, triggerSchedule: config.triggerSchedule });
   const wallet = config.wallet; // throws here, before anything runs, if live without a key
   await db.connect();
   const owner = randomBytes(16).toString('hex');
@@ -53,15 +92,9 @@ async function main() {
 
   let scheduler = null;
   let server = null;
-  const shutdown = async () => {
-    if (scheduler) scheduler.stop();
-    try { await repo.releaseBotLock(owner); } catch (err) { warn(`could not release the bot lock: ${err.message}`); }
-    if (server) server.close();
-    await db.close();
-    process.exit(0);
-  };
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  const shutdown = createShutdown({ getScheduler: () => scheduler, getServer: () => server, db, repo, owner });
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
 
   try {
     const chain = createChainContext({ config, wallet, repo });
@@ -110,4 +143,4 @@ if (require.main === module) {
   main().catch((err) => { console.error(`[moontra-bot] ${err.message}`); process.exit(1); });
 }
 
-module.exports = { buildApp, main, takeLock, LOCK_TTL_MS };
+module.exports = { buildApp, main, takeLock, createShutdown, LOCK_TTL_MS, SHUTDOWN_WAIT_MS };

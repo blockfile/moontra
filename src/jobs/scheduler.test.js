@@ -185,10 +185,33 @@ test('a gauge tick never runs a cycle', async () => {
   assert.equal(runs.length, 0);
 });
 
-test('paused: no tick runs', async () => {
-  const { s } = harness();
+test('paused: no tick runs a cycle', async () => {
+  const { s, runs } = harness();
   s.pause();
-  assert.deepEqual(await s.pollOnce('trigger', { mayFire: true }), { ran: false, reason: 'paused' });
+  const r = await s.pollOnce('trigger', { mayFire: true });
+  assert.equal(r.ran, false);
+  assert.equal(r.reason, 'paused');
+  assert.equal(runs.length, 0);
+});
+
+test('minor 4: paused ticks still read the claimable, re-check the recipient and write the collecting gauge, but never fire or resume', async () => {
+  const { s, runs, gauges, cycle, resumes } = harness({ unfinished: [{ id: 3 }] }); // over the threshold, and a cycle held
+  let recipientChecks = 0;
+  cycle.checkRecipient = async () => { recipientChecks += 1; return { ok: true }; };
+  s.pause();
+  for (const [trigger, mayFire] of [['trigger', true], ['gauge', false]]) {
+    const r = await s.pollOnce(trigger, { mayFire });
+    assert.equal(r.ran, false);
+    assert.equal(r.reason, 'paused');
+    assert.equal(r.claimable, 1);
+  }
+  assert.equal(recipientChecks, 2);
+  assert.equal(gauges.length, 2);
+  assert.ok(gauges.every((g) => g.status === 'collecting' && g.collectedQuote === 1));
+  assert.equal(runs.length, 0);
+  assert.equal(resumes.length, 0, 'a paused bot resumes nothing');
+  assert.equal(s.getState().lastClaimable, 1);
+  assert.equal(s.getState().isRunning, false);
 });
 
 test('an unfinished cycle that stays unfinished holds the trigger', async () => {

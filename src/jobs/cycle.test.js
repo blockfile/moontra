@@ -506,3 +506,15 @@ test('I1: a held send that stays held does not grow an error step per resume; ea
   world.land(world.sent.find((s) => s.tx.to === A.router).hash);
   assert.equal(byId(await cycle.resumeUnfinished(), c.id).status, 'complete');
 });
+
+// ---- final fixes minor 3: a swap with no price is a failed leg that sent nothing ----
+test('minor 3: a burn quoted at 0 fails its leg before any send; the other legs still run', async () => {
+  const { world, cycle } = setup({ world: { buyOut: () => 0n } });
+  const c = await cycle.run();
+  assert.equal(c.status, 'complete');
+  assert.equal(step(c, 'buyback').status, 'failed');
+  assert.equal(step(c, 'buyback').detail.error, 'the quote for this swap is 0; not trading without a price');
+  assert.equal(step(c, 'gas').status, 'ok');
+  assert.equal(world.attempts.filter((s) => s.tx.to === A.router).length, 0);
+  assert.ok(!world.attempts.some((s) => s.tx.to === A.montra && s.tx.data.includes(A.router.slice(2).toLowerCase())), 'no approval for the router either');
+});

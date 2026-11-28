@@ -29,6 +29,7 @@ test('buildStatus with every input null gives nulls, not zeros', () => {
   assert.deepStrictEqual(s.unfinishedCycles, []);
   assert.strictEqual(s.unsettledSends, 0);
   assert.deepStrictEqual(s.failedLegs, []);
+  assert.strictEqual(s.lastCycle, null);
   assert.strictEqual(s.scheduler, null);
   assert.strictEqual(s.dryRun, true);
   assert.strictEqual(s.tokenSymbol, 'MOON');
@@ -45,8 +46,10 @@ test('buildStatus converts base units and maps failed legs', () => {
     launch: { moontra: { token: '0xt', poolId: '0xp', hook: '0xh' } }, problems: ['bad hook'],
     unfinished: [{ id: 7 }], unsettled: [{}, {}],
     failedLegs: [{ cycle_id: 7, name: 'burn', detail: { error: 'boom' }, created_at: 'T' }],
+    lastCycle: { id: 8, status: 'running', note: 'waiting on a send', error: null, finished_at: null, steps: [{ name: 'claim' }], split_raw: { reward: '1' } },
     scheduler: { getState: () => ({ paused: false }) },
   });
+  assert.deepStrictEqual(s.lastCycle, { id: 8, status: 'running', note: 'waiting on a send', error: null, finished_at: null });
   assert.strictEqual(s.wallet.hypeBalance, 2);
   assert.strictEqual(s.wallet.montraBalance, 3);
   assert.strictEqual(s.claimableQuote, 0.5);
@@ -139,7 +142,7 @@ test('POST /recover: 200 passes cycle and leg through', async () => {
 test('GET /status survives every read failing', async () => {
   const boom = async () => { throw new Error('rpc dead'); };
   const cycle = { lastFeeCheck: () => null, getLaunch: boom };
-  const repo = { getUnfinishedCycles: boom, getUnsettledSends: boom, getFailedLegs: boom };
+  const repo = { getUnfinishedCycles: boom, getUnsettledSends: boom, getFailedLegs: boom, getLastCycle: boom };
   const chain = { wallet: { address: '0xabc' }, read: { call: boom }, addresses: boom };
   await withApp({ cycle, repo, chain, getPriceUsd: boom, scheduler: { getState: () => ({}) }, config: { ...config, tokenAddress: '0x1', walletIsEphemeral: false } }, async (call) => {
     const r = await call('GET', '/status');
@@ -147,5 +150,23 @@ test('GET /status survives every read failing', async () => {
     assert.strictEqual(r.body.wallet.hypeBalance, null);
     assert.strictEqual(r.body.claimableQuote, null);
     assert.strictEqual(r.body.launch, null);
+    assert.strictEqual(r.body.lastCycle, null);
+  });
+});
+
+test('GET /status serves the last cycle, its note and error', async () => {
+  const none = async () => null;
+  const cycle = { lastFeeCheck: () => null };
+  const repo = {
+    getUnfinishedCycles: async () => [{ id: 12 }], getUnsettledSends: async () => [{}], getFailedLegs: async () => [],
+    getLastCycle: async () => ({ id: 12, status: 'running', note: 'waiting on a send that may have gone out (0xab)', error: null, finished_at: null, steps: [] }),
+  };
+  const chain = { wallet: { address: '0xabc' }, read: { call: none }, addresses: none };
+  await withApp({ cycle, repo, chain, getPriceUsd: none, scheduler: { getState: () => ({}) }, config: { ...config, tokenAddress: null, walletIsEphemeral: false } }, async (call) => {
+    const r = await call('GET', '/status');
+    assert.strictEqual(r.status, 200);
+    assert.deepStrictEqual(r.body.lastCycle, { id: 12, status: 'running', note: 'waiting on a send that may have gone out (0xab)', error: null, finished_at: null });
+    assert.deepStrictEqual(r.body.unfinishedCycles, [12]);
+    assert.strictEqual(r.body.unsettledSends, 1);
   });
 });

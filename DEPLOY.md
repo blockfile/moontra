@@ -318,17 +318,26 @@ code is credited to a different address.
 Then:
 
 ```bash
+cd /var/www/moontra
+export API_KEY=$(grep -E '^API_KEY=' .env | cut -d= -f2-)
+
 pm2 restart moontra-bot --update-env   # still DRY_RUN=true
+# WAIT for the port, as in step 11: the bot connects to MongoDB and takes its lock before it
+# listens on 3100, so a curl on the next line can be refused by a bot that is starting normally.
+until curl -sf -H "x-api-key: $API_KEY" http://127.0.0.1:3100/status >/dev/null; do sleep 1; done
 curl -H "x-api-key: $API_KEY" -X POST http://127.0.0.1:3100/run
+
 # read the cycle, then, only with the owner's go-ahead:
 nano .env      # DRY_RUN=false
 pm2 restart moontra-bot --update-env
+until curl -sf -H "x-api-key: $API_KEY" http://127.0.0.1:3100/status >/dev/null; do sleep 1; done
 pm2 logs moontra-bot
 ```
 
 The first live cycle is the test that Montra's RPC carries each send. Watch it.
 
-Stop the schedule at any time without touching the public API:
+Stop paying out at any time without touching the public API (the gauge and the recipient check
+keep running while paused):
 
 ```bash
 curl -H "x-api-key: $API_KEY" -X POST http://127.0.0.1:3100/pause
@@ -385,6 +394,13 @@ quote is not enabled. Do not go live until `npm run check` shows `launch` as `�
 
 **`pm2 list` is empty but the bot is running.** Two pm2 daemons: something was started under a
 different account. Everything here runs as root; check with `whoami` before any pm2 command.
+
+**`another moontra bot holds the lock (host …, pid …) until …; stop it first`.** A bot is already
+running against this database (a second pm2 daemon, or a laptop pointed at the hosted URI). Only one
+may run: stop the one named. If that process is gone (it crashed, or was killed before it could
+release the lock), the lock frees itself at the time shown, at most 3 minutes on; if pm2 gave up on
+the bot meanwhile (`errored` in `pm2 status`), `pm2 restart moontra-bot`. See "One bot at a time" in
+`README.md`.
 
 **`npm ci` says it needs an existing package-lock.json.** The clone did not finish. Re-run it and let
 it complete.

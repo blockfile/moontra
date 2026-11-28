@@ -111,4 +111,14 @@ async function runStep(ctx, { cycleId, leg, step, kind = 'trade', cap, build }) 
   }
 }
 
-module.exports = { runStep, ledgerSignature, findLogs, gasLimitFor, LegError, movedNothing };
+// A swap quoted at 0 has no price: refused before any of its sends, approvals included. A swap
+// already on the ledger (a resume) is settled from that row instead, whatever the quote says now.
+const ZERO_QUOTE = 'the quote for this swap is 0; not trading without a price';
+async function refuseZeroQuote(ctx, swapKey, expectedOut) {
+  if (expectedOut !== 0n) return;
+  const row = await ctx.repo.findSend(swapKey);
+  if (row && !row.dry_run && !movedNothing(row)) return;
+  throw new LegError(ZERO_QUOTE);
+}
+
+module.exports = { runStep, ledgerSignature, findLogs, gasLimitFor, LegError, movedNothing, refuseZeroQuote, ZERO_QUOTE };

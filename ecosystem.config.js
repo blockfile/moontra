@@ -34,6 +34,9 @@ module.exports = {
       max_memory_restart: '400M',
       restart_delay: 5000,
       max_restarts: 10,
+      // On SIGINT the bot waits up to 60 s for a run in progress, then releases its single-bot
+      // lock. pm2's default (1.6 s) would kill it first and leave the lock to expire (3 minutes).
+      kill_timeout: 65000,
     },
   ],
 };

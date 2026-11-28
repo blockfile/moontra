@@ -38,19 +38,31 @@ async function call(method, path, body) {
   return { status: res.status, json };
 }
 
+// The lines the dry view prints, from GET /status. /status lists only each leg's latest failed
+// attempt, newest first and capped, so a leg missing here is not proof it has nothing to retry.
+function dryView(json, args) {
+  const name = args.leg === 'burn' ? 'buyback' : args.leg;
+  const failed = (json.failedLegs || []).filter((f) => f.cycleId === args.cycle);
+  const lines = [`cycle ${args.cycle}: ${failed.length ? 'failed legs' : 'no failed legs listed'}`];
+  for (const f of failed) lines.push(`  ${f.leg}: ${f.error} (${f.at})`);
+  lines.push(`wallet MONTRA: ${json.wallet && json.wallet.montraBalance}`);
+  const retry = `node scripts/recover.js --cycle ${args.cycle} --leg ${args.leg} --confirm`;
+  if (failed.some((f) => f.leg === name)) {
+    lines.push('', `To retry the ${args.leg} leg: ${retry}`);
+  } else {
+    lines.push('', `no failed ${args.leg} leg is listed for cycle ${args.cycle}. GET /status lists only the latest failures`
+      + ' (each leg\'s last attempt, newest first), so an older one may not show here;'
+      + ` --confirm lets the bot decide, and it refuses a leg that did not fail: ${retry}`);
+  }
+  return lines;
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  const name = args.leg === 'burn' ? 'buyback' : args.leg;
   if (!args.confirm) {
     const { status, json } = await call('GET', '/status');
     if (status !== 200 || !json || typeof json !== 'object') throw new Error(`GET /status on port ${config.botPort} did not answer like the bot (${status}); is something else on BOT_PORT?`);
-    const failed = (json.failedLegs || []).filter((f) => f.cycleId === args.cycle);
-    console.log(`cycle ${args.cycle}: ${failed.length ? 'failed legs' : 'no failed legs'}`);
-    for (const f of failed) console.log(`  ${f.leg}: ${f.error} (${f.at})`);
-    console.log(`wallet MONTRA: ${json.wallet && json.wallet.montraBalance}`);
-    console.log(failed.some((f) => f.leg === name)
-      ? `\nTo retry the ${args.leg} leg: node scripts/recover.js --cycle ${args.cycle} --leg ${args.leg} --confirm`
-      : `\ncycle ${args.cycle} has no failed ${args.leg} leg to retry.`);
+    for (const l of dryView(json, args)) console.log(l);
     return;
   }
   const { status, json } = await call('POST', '/recover', { cycle: args.cycle, leg: args.leg, confirm: true });
@@ -58,4 +70,8 @@ async function main() {
   if (status !== 200) process.exitCode = 1;
 }
 
-main().catch((err) => { console.error(`[moontra] ${err.message}`); process.exit(1); });
+if (require.main === module) {
+  main().catch((err) => { console.error(`[moontra] ${err.message}`); process.exit(1); });
+}
+
+module.exports = { parseArgs, dryView };

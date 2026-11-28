@@ -67,3 +67,51 @@ test('sellForGas approves MONTRA to Permit2 and Permit2 to the router, then sell
   await sellForGas(ctx, { cycleId: 2, launch, amount });
   assert.equal(world.sent.length, 4);
 });
+
+// ---- final fixes minors 2 and 3 ----
+const { LegError } = require('./steps');
+const ZERO = 'the quote for this swap is 0; not trading without a price';
+
+test('minor 2: the gas swap\'s deadline comes from a block read after the approvals; the Permit2 expiry from the first read', async () => {
+  let t = 2_000_000_000; // ms; block time follows it
+  const world = gasWorld({ now: () => t, onSend: (rec) => { if (rec.tx.to === A.permit2) t += 600_000; return null; } }); // the approvals took 10 minutes
+  world.setBalance(A.montra, wallet.address, 10n ** 22n);
+  const { ctx, launch } = await setup(world);
+  const first = Math.floor(2_000_000_000 / 1000);
+  await sellForGas(ctx, { cycleId: 1, launch, amount: 8n * 10n ** 18n });
+  const [, permit2, execute] = world.sent.map((s) => s.tx);
+  assert.equal(PERMIT2.decodeFunctionData('approve', permit2.data)[3], BigInt(first + 30 * 24 * 3600));
+  assert.equal(UNIVERSAL_ROUTER.decodeFunctionData('execute', execute.data)[2], BigInt(first + 600 + 300));
+});
+
+test('minor 3: a burn quoted at 0 is refused before any send, approval included', async () => {
+  const world = montraWorld({ wallet: wallet.address, buyOut: () => 0n });
+  world.setBalance(A.montra, wallet.address, 1000n);
+  const { ctx, launch } = await setup(world);
+  await assert.rejects(buyAndBurn(ctx, { cycleId: 1, launch, amount: 200n }), (e) => e instanceof LegError && e.message === ZERO && !e.maybeSent);
+  assert.equal(world.attempts.length, 0);
+});
+
+test('minor 3: a gas sale quoted at 0 is refused before any send', async () => {
+  const world = gasWorld({ routeOut: () => 0n });
+  world.setBalance(A.montra, wallet.address, 10n ** 22n);
+  const { ctx, launch } = await setup(world);
+  await assert.rejects(sellForGas(ctx, { cycleId: 1, launch, amount: 8n * 10n ** 18n }), (e) => e instanceof LegError && e.message === ZERO);
+  assert.equal(world.attempts.length, 0);
+});
+
+test('minor 3: a swap already on the ledger is settled even if the quote reads 0 now', async () => {
+  const world = montraWorld({ wallet: wallet.address });
+  world.setBalance(A.montra, wallet.address, 10n ** 22n);
+  const { ctx, launch } = await setup(world);
+  await buyAndBurn(ctx, { cycleId: 7, launch, amount: 200n });
+  await sellForGas(ctx, { cycleId: 7, launch, amount: 8n * 10n ** 18n });
+  const sent = world.sent.length;
+  world.state.buyOut = () => 0n;
+  world.state.routeOut = () => 0n;
+  const b = await buyAndBurn(ctx, { cycleId: 7, launch, amount: 200n });
+  const g = await sellForGas(ctx, { cycleId: 7, launch, amount: 8n * 10n ** 18n, ignoreCeiling: true });
+  assert.equal(b.swap.resumed, true);
+  assert.equal(g.swap.resumed, true);
+  assert.equal(world.sent.length, sent);
+});

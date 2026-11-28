@@ -146,16 +146,23 @@ async function getStats() {
   };
 }
 
-/** Failed reward/buyback/gas/dev steps, newest first. */
+/**
+ * Reward/buyback/gas/dev legs whose LATEST step of that name in their cycle failed, newest first:
+ * a leg a recovery has since paid drops off the list, and a retry that failed too shows once.
+ */
 async function getFailedLegs(limit = 20) {
   return getDb()
     .collection('steps')
-    .find(
-      { status: 'failed', name: { $in: ['reward', 'buyback', 'gas', 'dev'] } },
-      { projection: { _id: 0, cycle_id: 1, name: 1, detail: 1, created_at: 1 } }
-    )
-    .sort({ id: -1 })
-    .limit(limit)
+    .aggregate([
+      { $match: { name: { $in: ['reward', 'buyback', 'gas', 'dev'] } } },
+      { $sort: { id: 1 } },
+      { $group: { _id: { cycle_id: '$cycle_id', name: '$name' }, last: { $last: '$$ROOT' } } },
+      { $replaceRoot: { newRoot: '$last' } },
+      { $match: { status: 'failed' } },
+      { $sort: { id: -1 } },
+      { $limit: limit },
+      { $project: { _id: 0, cycle_id: 1, name: 1, detail: 1, created_at: 1 } },
+    ])
     .toArray();
 }
 

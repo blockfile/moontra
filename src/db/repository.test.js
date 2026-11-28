@@ -256,3 +256,22 @@ test('the bot lock defaults to this host and pid and the current time', async ()
   assert.ok(new Date(l.expiresAt).getTime() > Date.now());
   await repo.releaseBotLock('ccc');
 });
+
+// final fixes minor 1: GET /status lists a leg only while its latest attempt failed
+
+test('failed legs lists a leg only while the latest step of that name in that cycle failed', async () => {
+  const id = await repo.createCycle({ dryRun: false });
+  await repo.addStep({ cycleId: id, name: 'buyback', status: 'failed', detail: { error: 'slippage' } });
+  await repo.addStep({ cycleId: id, name: 'gas', status: 'failed', detail: { error: 'no route' } });
+  let f = (await repo.getFailedLegs()).filter((s) => s.cycle_id === id);
+  assert.deepStrictEqual(f.map((s) => s.name).sort(), ['buyback', 'gas']);
+  await repo.addStep({ cycleId: id, name: 'buyback', status: 'ok', detail: {} }); // recovered
+  f = (await repo.getFailedLegs()).filter((s) => s.cycle_id === id);
+  assert.deepStrictEqual(f.map((s) => s.name), ['gas']);
+  assert.strictEqual(f[0].detail.error, 'no route');
+  await repo.addStep({ cycleId: id, name: 'gas', status: 'failed', detail: { error: 'still no route' } }); // a retry failed too
+  f = (await repo.getFailedLegs()).filter((s) => s.cycle_id === id);
+  assert.strictEqual(f.length, 1, 'one row per leg, its latest attempt');
+  assert.strictEqual(f[0].detail.error, 'still no route');
+  await repo.finishCycle(id, { status: 'complete' });
+});

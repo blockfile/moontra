@@ -129,9 +129,9 @@ when `API_KEY` is set. Never proxy this port.
 
 | Route | Does |
 | --- | --- |
-| `GET /status` | `feeRecipientOk`, claimable MONTRA and USD, wallet HYPE and MONTRA, the last cycle's failed legs, scheduler state |
+| `GET /status` | `feeRecipientOk`, claimable MONTRA and USD, wallet HYPE and MONTRA, `lastCycle`, `failedLegs`, `unfinishedCycles`, `unsettledSends`, scheduler state |
 | `POST /run` | one cycle now (409 while one runs) |
-| `POST /pause`, `POST /resume` | stop and restart the schedule |
+| `POST /pause`, `POST /resume` | stop and restart payouts; while paused the gauge and the recipient check still run every poll, but nothing fires or resumes |
 | `POST /recover` | retry one failed leg: `{ "cycle": 12, "leg": "reward", "confirm": true }` |
 
 Scripts (all read-only except `recover.js --confirm`, which asks the running bot to send):
@@ -151,7 +151,10 @@ Scripts (all read-only except `recover.js --confirm`, which asks the running bot
 
 If a leg fails (a swap that reverted, a quote that came back empty), its share stays in the wallet as
 MONTRA. Later cycles split only their own claim, so nothing sends it on by itself. `GET /status`
-lists the failed legs under `failedLegs`.
+lists the failed legs under `failedLegs`: each leg whose latest attempt failed, newest first (the
+latest 20), so a leg a recovery has paid drops off the list. When the leg you ask about is not
+listed, `recover.js` says so and that `--confirm` lets the bot decide; the bot refuses a leg that
+did not fail.
 
 ```
 node scripts/recover.js --cycle 12 --leg reward             # shows cycle 12's failed legs and the wallet's MONTRA
@@ -166,15 +169,58 @@ longer holds. It also refuses while any other cycle is unfinished or any other s
 its way (`another send may still be on its way (cycle 14 buyback/swap); wait for it to settle`): a
 retry signed beside a held send could take that send's nonce.
 
-A cycle can also sit unfinished, with status `running`. That means a send may have gone out and the
-bot could not tell. It does not fail the cycle, because the money may have moved; instead the bot
-settles that send (a receipt, or the identical signed bytes re-sent, never re-signed) and resumes
-the cycle from its first leg that is not finished. It tries on every poll tick (every minute with
-the default `POLL_SCHEDULE`), whether or not the trigger would fire, and at start. The scheduler
-does not start a new cycle while one is unfinished, and a cycle that stays held records a repeated
-error once, not once a tick. If a retry's send may have gone out, run the same recovery again to settle
-it; until then no new cycle starts either (`a recovery's send may have gone out (cycle 12
-buyback/swap#2); run the same recovery again to settle it`).
+If a retry's send may have gone out, run the same recovery again to settle it; until then no new
+cycle starts either (`a recovery's send may have gone out (cycle 12 buyback/swap#2); run the same
+recovery again to settle it`).
+
+## A cycle is held
+
+A cycle can sit unfinished, with status `running`. That means a send may have gone out and the bot
+could not tell. It does not fail the cycle, because the money may have moved, and no new cycle
+starts while it is held. `GET /status` shows it:
+
+- `unfinishedCycles`: the ids of the cycles still `running`;
+- `unsettledSends`: how many sends are signed or sent with no receipt yet;
+- `lastCycle`: `{ id, status, note, error, finished_at }`, where `note` says what it is waiting on
+  (the hash of the send, or why it stopped).
+
+**It settles by itself.** On every poll tick (every minute with the default `POLL_SCHEDULE`),
+whether or not the trigger would fire, and at start, the bot settles the held send (a receipt, or
+the identical signed bytes re-sent, never re-signed) and resumes the cycle from its first leg that
+is not finished. A cycle that stays held records a repeated error once, not once a tick. Pausing
+stops this too; resume to let it settle.
+
+**A dropped send is rebuilt.** Held bytes can never land once another transaction has used their
+nonce. When the account's mined nonce count is past a held send's nonce and the send still has no
+receipt (read after the count), the bot records it `dropped` (with a note naming the old hash) and
+builds that step afresh at a new nonce. A dropped send moved nothing. A read that fails is no
+verdict: the cycle stays held and the next tick tries again.
+
+**The claim mined but its amount could not be read.** The note then says `the claim mined but its
+amount could not be read from the hook's log (0x…); an operator must resolve cycle N`. The bot will
+not guess the amount, because it never splits MONTRA the wallet already held, so this one waits for
+you, holding every new cycle. Look the claim's hash up on chain and compare the hook's
+`CreatorFeesClaimed(poolId, to, amount)` log with what the cycle recorded. Only an operator resolves
+it, by hand in the database. Edit nothing without a backup first (`mongodump`): either record the
+amount the log shows as the cycle's `claim` step (`status: 'ok'`, `detail.claimedRaw` in base units
+and `detail.quoteClaimed` in whole MONTRA), so the next tick splits exactly that, or, if the claim
+paid this wallet nothing, finish the cycle as `failed`.
+
+## One bot at a time
+
+Only one `bot.js` may run against a database and wallet: a second would resume the first one's
+running cycle and race it for the wallet's nonces. The bot takes a lock in MongoDB (`state`
+collection, `_id: 'bot-lock'`, holding its host, pid and expiry) right after it connects, and
+refuses to start while another live bot holds it: `another moontra bot holds the lock (host h, pid
+p) until t; stop it first`.
+
+The lock is a 3-minute lease renewed on every scheduler tick, so keep `POLL_SCHEDULE` ticking more
+often than every 3 minutes (the default is every minute). A shutdown (`SIGINT`/`SIGTERM`, as
+`pm2 restart` sends) stops the schedule, waits up to 60 seconds for a run in progress, then releases
+the lock; `ecosystem.config.js` gives pm2 a matching `kill_timeout`. A bot that dies without
+releasing it (a crash, a `kill -9`) leaves the lock to expire within 3 minutes; until then a new
+bot refuses to start. If a bot ever finds its lock taken by another, it stops its schedule, logs
+`LOCK LOST`, and refuses every send (`POST /run`, recovery, every tick) until it is restarted.
 
 ## Configuration
 
