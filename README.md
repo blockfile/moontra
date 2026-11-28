@@ -1,0 +1,247 @@
+# Moontra rewards bot and stats API
+
+Moontra is a token on Montra (montramarkets.xyz), which runs on the Elysium chain (chain id 99901).
+Every Montra token earns creator fees in its quote token. Moontra is paired with **MONTRA**, so its
+fees accrue in MONTRA. This repository holds two Node processes that put those fees to work and
+publish the numbers:
+
+- `bot.js` claims the dev wallet's creator fees on a schedule and splits them.
+- `server.js` is the public stats API a website reads.
+
+Nothing here has been tested against a live Moontra launch. Every chain read has been checked
+against Montra's real contracts, but every send is covered by tests only: the first live cycle is
+the test (see [Going live](#going-live)).
+
+## What it does
+
+Each cycle claims whatever the Moontra pool owes the dev wallet and splits it:
+
+```
+pre-checks          the pool still pays this wallet; enough HYPE for gas; something to claim
+claim               LaunchHook.claim -> MONTRA in the wallet (amount read from the hook's log)
+  reward  (70%)     MONTRA -> the Moontra token, distribute(): streamed to every holder over an hour
+  buyback (20%)     MONTRA -> Moontra in its own pool, delivered to 0x...dEaD
+  gas     (10%)     MONTRA -> KNTQ -> HYPE, kept for the bot's own gas
+  dev  (remainder)  forwarded to DEV_PAYOUT_ADDRESS, or left in the wallet
+```
+
+The split is `REWARD_PCT=70`, `BURN_PCT=20`, `GAS_PCT=10`; the dev cut is whatever is left (zero at
+70/20/10). Holders go first: their leg never swaps, so a bad price cannot block their payout. A
+failed leg leaves its share in the wallet as MONTRA and the next leg still runs.
+
+Burned Moontra is sent to `0x000000000000000000000000000000000000dEaD`, which Montra's token
+excludes from rewards. The token's `totalSupply` does not drop; the burn shows in the ledger and in
+`burnedPctOfSupply`.
+
+## Two processes, one database
+
+| Process | Does | Holds the key | Reachable |
+| --- | --- | --- | --- |
+| `server.js` (`npm start`) | the public stats API | no | nginx, then the site's API host |
+| `bot.js` (`npm run bot`) | the scheduler, the cycle, the operator API | yes (`WALLET_PRIVATE_KEY`) | `127.0.0.1` only |
+
+They share one MongoDB. The bot is the only writer; the API only reads. PM2 runs both in fork mode,
+one instance each (`ecosystem.config.js`), and nginx and Certbot front the API (`DEPLOY.md`).
+
+## The wallet and its risk
+
+The dev wallet's private key sits in `.env` on the server and is read by `bot.js` only. That wallet
+is the pool's only creator-fee recipient, so the key is the fee stream. Anyone who holds it can call
+`updateRecipient` on Montra's hook and send every future creator fee to another address for good:
+there is no accept step on the new recipient's side (see "Creator fees" in Montra's docs). An
+alternative would have been a FeeSplitter contract that holds the holders' share out of a stolen
+key's reach; the single-recipient route was chosen so the percentages stay adjustable.
+
+What to do about it:
+
+- `chmod 600 .env`, key-only SSH, and nothing else running on the box.
+- The bot re-checks `LaunchHook.recipientOf(poolId)` on every poll and every cycle. `GET /status`
+  reports `feeRecipientOk`; if it turns `false`, the pool is paying someone else, so treat the key as
+  stolen and move whatever you still control.
+- Keep only a little HYPE in the wallet. The bot's gas comes from the 10% leg.
+- The wallet must be a plain account (an EOA), because the bot signs every transaction itself with a plain key.
+
+## When it pays
+
+- **Poll** (`POLL_SCHEDULE`, default every minute) reads what `LaunchLens.creatorClaimable` says a
+  claim would pay, prices it with MONTRA's USD from Montra's API, and writes the fee gauge. It never
+  pays.
+- **Trigger** (`TRIGGER_SCHEDULE`, default `0 * * * *`, hourly) is the only time a cycle may start,
+  and only if the claimable amount clears the threshold. If both schedules are equal they run as one
+  task. `POST /run` on the operator API runs a cycle now, ignoring the trigger.
+
+`TRIGGER_MODE` picks the threshold:
+
+| Mode | Fires when |
+| --- | --- |
+| `accumulation` (default) | the claimable MONTRA is worth at least `CLAIM_EVERY_USD`; it holds if MONTRA's price is unavailable |
+| `token` | at least `CLAIM_EVERY_TOKENS` MONTRA is claimable; needs no price |
+| `interval` | anything above zero has accrued |
+
+Anything else in `TRIGGER_MODE` means `accumulation`.
+
+**Hourly matches the stream.** Montra streams a distribution over 3,600 seconds. If new money
+arrives while an earlier distribution is still streaming and is under 1% of what remains, Montra
+parks it for a later distribution instead of adding it. The transfer still happened; the ledger row
+says `parked`. Hourly distributions keep each one well above that line.
+
+**Send budget.** A cycle is about five sends and about 1M gas. Montra counts the claim and the two
+swaps as other kinds of send; only the MONTRA transfer and `distribute()` count against the limit
+of 600 non-trade sends a day per account. Hourly that is 48 a day. An account may send 10 a minute
+and 1,500 a day, with 4 in flight (see "Sending transactions" in Montra's docs); the bot paces itself
+under those (`SEND_PER_MIN`, `SEND_GAP_MS` and the rest).
+
+## What holders see
+
+The 70% arrives in the Moontra token as a one-hour stream of MONTRA. Montra's keepers push it to
+ordinary wallets (no code, or an EIP-7702 delegation) once a payout is worth about $0.40, for a
+0.25% fee. Contracts and small holders claim it themselves on Montra. The bot does not push
+rewards, and there is no airdrop, no holder index and no disperser: every holder earns pro rata,
+the team's wallets included.
+
+## The public API
+
+`server.js` serves these at `/` and `/api`. A value that cannot be sourced is `null`, never `0`.
+Only rows with a real transaction hash are served, so dry-run rows never appear.
+
+| Route | Returns |
+| --- | --- |
+| `GET /token` | name, ticker, contract address, chain |
+| `GET /stats` | see below |
+| `GET /rewards?cursor&limit` | the distribution ledger, one row per reward leg, plus the meter |
+| `GET /rewards/meter` | `{ accumulatedUsd, thresholdUsd, secondsUntilCheck, state }` |
+| `GET /distribution` | `{ collectedUsd, thresholdUsd, status, lastDistributionId, lastDistributionAt, asOf }` |
+| `GET /burns` | the burn ledger |
+| `GET /health` | `{ ok, uptimeSec }` |
+
+`/stats` carries `marketCap`, `holders`, `priceUsd`, `liquidityUsd` (always `null`: Montra's API
+gives no USD liquidity), `totalRewarded`, `totalRewardedUsd`, `totalBurned`, `totalBurnedUsd`,
+`burnedPctOfSupply`, `feesEarned`, `claimable`, `claimableUsd`, `claimTrigger`, `claimProgressPct`,
+`claimableAsOf`, `symbol`, `rewardSymbol` (what holders are paid in) and `tokenAddress`.
+
+`/rewards` rows are distributions, not per-holder transfers, because Montra streams to holders.
+Transaction links use `EXPLORER_TX_BASE`; blank means `txUrl: null`.
+
+## The operator API and scripts
+
+`bot.js` listens on `127.0.0.1:BOT_PORT` (default 3100). Every route needs the header `x-api-key`
+when `API_KEY` is set. Never proxy this port.
+
+| Route | Does |
+| --- | --- |
+| `GET /status` | `feeRecipientOk`, claimable MONTRA and USD, wallet HYPE and MONTRA, the last cycle's failed legs, scheduler state |
+| `POST /run` | one cycle now (409 while one runs) |
+| `POST /pause`, `POST /resume` | stop and restart the schedule |
+| `POST /recover` | retry one failed leg: `{ "cycle": 12, "leg": "reward", "confirm": true }` |
+
+Scripts (all read-only except `recover.js --confirm`, which asks the running bot to send):
+
+- `npm run check` is the preflight: it reads the chain and Montra's API and prints a line per
+  condition, marked `✓` (fine), `✗` (blocks going live) or `·` (information). It sends nothing and
+  exits 1 if any line is `✗`. The lines are `mode`, `token`, `registry`, `launch` (the trust
+  checks), `recipient`, `claimable` (with the trigger verdict), `gas`, `approvals`, `burn quote`,
+  `gas route` and `montra api`. With no `WALLET_PRIVATE_KEY` it still runs: the recipient, gas and
+  approvals lines say they cannot compare.
+- `node scripts/claimable.js [0xTOKEN] [--wallet 0xADDRESS]` needs no key at all. It prints the
+  pool's fee recipient, what is claimable now in MONTRA and USD, and, with `--wallet`, whether that
+  address is the recipient. It uses `TOKEN_ADDRESS` when no token is given.
+- `node scripts/recover.js --cycle <id> --leg reward|burn|gas|dev [--confirm]`: see below.
+
+## Recovery
+
+If a leg fails (a swap that reverted, a quote that came back empty), its share stays in the wallet as
+MONTRA. Later cycles split only their own claim, so nothing sends it on by itself. `GET /status`
+lists the failed legs under `failedLegs`.
+
+```
+node scripts/recover.js --cycle 12 --leg reward             # shows cycle 12's failed legs and the wallet's MONTRA
+node scripts/recover.js --cycle 12 --leg reward --confirm   # re-runs that leg with the share it recorded
+```
+
+`recover.js` is only a client of the running bot's operator API. It never reads the key, builds a
+sender or opens the database; the retry runs inside `bot.js`, and never while a cycle is running
+(the bot answers 409). Start `bot.js` first, with `DRY_RUN=false`: recovery sends real transactions
+and refuses in dry run. It refuses a leg that did not fail, and a cycle whose share the wallet no
+longer holds.
+
+A cycle can also sit unfinished, with status `running`. That means a send may have gone out and the
+bot could not tell. It does not fail the cycle, because the money may have moved; instead the next
+start settles that send (a receipt, or the identical signed bytes re-sent, never re-signed) and
+resumes the cycle from its first leg that is not finished. The scheduler does not start a new cycle
+while one is unfinished. If a retry's send may have gone out, run the same recovery again to settle it.
+
+## Configuration
+
+`cp .env.example .env`; every key has a default or a comment there. The ones that matter:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `TOKEN_ADDRESS` | blank | Moontra's address, set after the launch. Blank: the bot idles |
+| `WALLET_PRIVATE_KEY` | blank | the dev wallet; `bot.js` only |
+| `DRY_RUN` | `true` | simulate every send; nothing is broadcast |
+| `REWARD_PCT` / `BURN_PCT` / `GAS_PCT` | 70 / 20 / 10 | the split; the remainder is the dev cut |
+| `DEV_PAYOUT_ADDRESS` | blank | where the dev cut goes; blank keeps it in the wallet |
+| `TRIGGER_MODE` | `accumulation` | `accumulation`, `token` or `interval` |
+| `TRIGGER_SCHEDULE` / `POLL_SCHEDULE` | `0 * * * *` / `* * * * *` | when a cycle may start / how often the chain is read |
+| `CLAIM_EVERY_USD` / `CLAIM_EVERY_TOKENS` | 25 / 1000 | the thresholds |
+| `SLIPPAGE_PCT` | 5 | maximum slippage on both swaps |
+| `GAS_RESERVE_HYPE` | 0.01 | a cycle refuses below this much HYPE in the wallet |
+| `GAS_CEILING_HYPE` | 0 | skip the gas leg at or above this much HYPE; 0 means always swap |
+| `GAS_POOL_FEE` / `GAS_POOL_TICK_SPACING` | 3000 / 60 | the plain KNTQ/HYPE pool |
+| `RPC_URL` / `SEND_RPC_URL` | `https://rpc.montramarkets.xyz` | reads / sends |
+| `MONTRA_API` | `https://api.montramarkets.xyz` | market data |
+| `PORT` / `BOT_PORT` | 3000 / 3100 | the public API / the operator API |
+| `API_KEY` | blank | guards the operator API; blank leaves it open to the machine |
+| `CORS_ORIGINS` | localhost | origins allowed to call the public API |
+| `MONGODB_URI` / `MONGODB_DB` | local / `moontra` | the database |
+
+Contract addresses are not config: they come from Montra's registry
+(`0xF1E2FA75422F889e565F3142bdbf60B28dce2aa7`) when the process starts. Only the registry, MONTRA
+and the dead address are written into the code's defaults.
+
+## Quick start
+
+```bash
+npm install
+cp .env.example .env     # then edit it
+npm test                 # no network, no key
+npm run check            # read-only preflight
+npm start                # the public API
+npm run bot              # the scheduler and the operator API (a second terminal)
+```
+
+Montra's RPC sends only Montra's own transactions (see "Sending transactions" in Montra's docs).
+TLS verification is never turned off anywhere in this code.
+
+## Going live
+
+1. Launch Moontra on Montra **paired with MONTRA**, from the dev wallet, with the creator fees paid
+   to that wallet (the default single recipient).
+2. Set `TOKEN_ADDRESS` and `WALLET_PRIVATE_KEY`; keep `DRY_RUN=true`.
+3. Fund the wallet with a little HYPE on Elysium.
+4. `npm run check`: every line `✓`, including the recipient.
+5. Watch a dry-run cycle (`POST /run`).
+6. With the operator's go-ahead, set `DRY_RUN=false` and watch the first live cycle: it is the test
+   that Montra's RPC carries each send. The first live cycle only runs with the owner's go-ahead.
+
+Before the key is on the server at all, `node scripts/claimable.js 0xTOKEN --wallet 0xYOURWALLET`
+tells you whether the launch pays the address you think it does.
+
+## What was left out of artificialneko-api, and why
+
+This repository has the same shape as `artificialneko-api` (two processes, MongoDB, a cron scheduler,
+the same public routes) but almost none of its chain code.
+
+| Left out | Why |
+| --- | --- |
+| Airdrop, disperser contracts and their deploy scripts | Montra's token streams to holders itself, and Montra's RPC refuses our own contracts. |
+| Holder index, holder minimums, reward caps, clusters, excludes | Only needed for an airdrop of our own. Every holder earns pro rata. |
+| The escrow sweep, bonding-curve code, the swap helper contract, the old gas swap, the code-hash guard | Replaced by Montra's `claim`, `LaunchRouter.swapExactIn`, the Universal Router gas route and the registry checks. |
+| DexScreener | Montra's API provides the token card. |
+| Stats keys named after the old quote and chain | Served as `claimable`, `claimableUsd`, `claimTrigger` and `rewardSymbol`. |
+
+## Not here
+
+Pushing rewards to holders, a holder index or per-holder earnings route, the website itself, a
+FeeSplitter route, launching the token (Montra's site does that), and any indirect or edge-hiding
+transfer.
