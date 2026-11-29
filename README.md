@@ -124,23 +124,29 @@ under the cycle's run flag, so it never sends beside a cycle, a resume or a reco
 - It brings the holder index up to date: every address the token was sent to, from its Transfer
   logs since `HOLDERS_FROM_BLOCK` (blank: the launch block from Montra's API), with a cursor like the
   payout index's.
-- It reads every holder's `earned()` and pushes everyone owed at least `PUSH_MIN_USD` ($0.05) at
-  MONTRA's price who holds at least `PUSH_MIN_HOLD` (100,000) MOONTRA, the site's minimum, biggest
-  first, `PUSH_BATCH` (40) a send, in one `pushRewards` call. Only wallets with no code or an
+- It reads every holder's `earned()` and pushes everyone who holds at least `PUSH_MIN_HOLD`
+  (100,000) MOONTRA, the site's minimum, and is owed anything, biggest first, `PUSH_BATCH` (40) a
+  send, in one `pushRewards` call. `PUSH_MIN_USD` above 0 (blank: 0) pushes only those owed that
+  much at MONTRA's price, which spends less gas on small payouts. Only wallets with no code or an
   EIP-7702 delegation: the token pays those; a contract claims for itself.
 - The minimum is the bot's, not the token's. Montra's token credits every holder pro rata and has
   no way to exclude one, so a holder under 100,000 still earns their (small) share; it waits in the
   token for them to claim on Montra, and the bot spends no gas on it. On 29 Nov 2026, 38 of the 39
   rewarded holders held 100,000 or more; the other held under 1 MOONTRA.
-- At most every `PUSH_EVERY_MIN` (3) minutes and `PUSH_MAX_PER_DAY` (400) times in 24 h, counted
-  from the ledger, so a restart keeps the pace. `pushRewards` counts against Montra's 600 non-trade
+- At most every `PUSH_EVERY_MIN` (4) minutes and `PUSH_MAX_PER_DAY` (400) times in 24 h, counted
+  from the ledger, so a restart keeps the pace. A push every 4 minutes all day is 360 sends, inside
+  the 400: the budget never runs out before the day does. `pushRewards` counts against Montra's 600 non-trade
   sends a day, and the cycles need the rest.
 - It pushes nothing while paused, while a cycle is unfinished or another send is held (its nonce is
-  not ours to take), or without a price. An earlier push left on its way is settled first, exactly
+  not ours to take), or, with a USD minimum set, without a price. An earlier push left on its way is settled first, exactly
   as a resume would. A dry run says what it would push and sends nothing.
 
-The token pays the caller 0.25% of each push, so that much comes back to the wallet. Gas was 0.5
-gwei on 29 Nov 2026: a push to 40 holders (about 3.4M gas) cost about 0.0017 HYPE. If Montra ever
+The token pays the caller 0.25% of each push, so that much comes back to the wallet. Gas is the
+wallet's: on 29 Nov 2026 (0.5 gwei) a push cost about 77,000 gas a holder, about 0.00004 HYPE
+($0.0024). With 38 holders paid every 4 minutes that is about $1.40 an hour while a stream runs,
+at most about $33 a day if streams run all day; nothing is spent while nobody is owed anything.
+Keep the wallet's HYPE topped up (`/status`, `wallet.hypeBalance`), or raise `PUSH_EVERY_MIN` or
+set `PUSH_MIN_USD` to spend less. If Montra ever
 refuses a push's gas limit (`gas-limit` in the log), lower `PUSH_BATCH`. `PUSH_ENABLED=false` turns
 it off and leaves pushing to Montra's keepers. There is still no airdrop and no disperser: the
 MONTRA moves from the token to each holder, by the token's own accounting.
@@ -353,8 +359,8 @@ must be a number (`SLIPPAGE_PCT=0.5%` refuses). The ones that matter:
 | `CLAIM_EVERY_HYPE` / `CLAIM_EVERY_TOKENS` | 1 / 1500 | the thresholds (hype / token) |
 | `PAYOUTS_FROM_BLOCK` / `PAYOUTS_SYNC_MS` | blank / 60000 | where the payout index begins (blank: the head) / how often it reads |
 | `PUSH_ENABLED` | true | push holders' earned MONTRA into their wallets (false: leave it to Montra's keepers) |
-| `PUSH_EVERY_MIN` / `PUSH_MAX_PER_DAY` | 3 / 400 | at most one push this often / this many in 24 h (1 to 540) |
-| `PUSH_MIN_USD` / `PUSH_BATCH` | 0.05 / 40 | a holder is pushed once owed this much / holders per push (1 to 100) |
+| `PUSH_EVERY_MIN` / `PUSH_MAX_PER_DAY` | 4 / 400 | at most one push this often / this many in 24 h (1 to 540) |
+| `PUSH_MIN_USD` / `PUSH_BATCH` | 0 / 40 | 0: every holder owed anything is pushed; above 0, only those owed this many USD / holders per push (1 to 100) |
 | `PUSH_MIN_HOLD` | 100000 | only wallets holding this many MOONTRA are pushed (the site's MIN_HOLD); 0 pushes any holder |
 | `HOLDERS_FROM_BLOCK` | blank | where the holder index begins (blank: the launch block from Montra's API) |
 | `SLIPPAGE_PCT` | 5 | maximum slippage on both swaps |

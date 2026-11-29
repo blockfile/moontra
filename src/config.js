@@ -47,15 +47,17 @@ if (payoutsFromBlock !== null && !(Number.isInteger(payoutsFromBlock) && payouts
 }
 const payoutsSyncMs = num('PAYOUTS_SYNC_MS', env.PAYOUTS_SYNC_MS, 60_000);
 if (!(payoutsSyncMs >= 5_000)) throw new Error(`PAYOUTS_SYNC_MS must be at least 5000, got ${payoutsSyncMs}`);
-// Pushing holders' rewards into their wallets: once a minute the bot reads what each holder has
-// earned from the token's stream and calls the token's pushRewards for everyone whose share is
-// worth PUSH_MIN_USD, at most every PUSH_EVERY_MIN minutes and PUSH_MAX_PER_DAY times in 24 h
+// Pushing holders' rewards into their wallets: the bot reads what each holder has earned from the
+// token's stream and calls the token's pushRewards for every holder of PUSH_MIN_HOLD tokens who is
+// owed anything (or at least PUSH_MIN_USD, if set), at most every PUSH_EVERY_MIN minutes (4: 360
+// sends a day, so the PUSH_MAX_PER_DAY budget lasts the day) and PUSH_MAX_PER_DAY times in 24 h
 // (Montra allows 600 non-trade sends a day; the cycles need the rest), PUSH_BATCH holders a send.
 const pushEnabled = bool('PUSH_ENABLED', env.PUSH_ENABLED, true);
-const pushEveryMin = num('PUSH_EVERY_MIN', env.PUSH_EVERY_MIN, 3);
+const pushEveryMin = num('PUSH_EVERY_MIN', env.PUSH_EVERY_MIN, 4);
 if (!(Number.isInteger(pushEveryMin) && pushEveryMin >= 1)) throw new Error(`PUSH_EVERY_MIN must be a whole number of minutes, at least 1, got ${env.PUSH_EVERY_MIN}`);
-const pushMinUsd = num('PUSH_MIN_USD', env.PUSH_MIN_USD, 0.05);
-if (!(pushMinUsd > 0)) throw new Error(`PUSH_MIN_USD must be above 0, got ${env.PUSH_MIN_USD}`);
+// 0: every holder owed anything is pushed; above 0, only those owed at least this many USD.
+const pushMinUsd = num('PUSH_MIN_USD', env.PUSH_MIN_USD, 0);
+if (!(pushMinUsd >= 0)) throw new Error(`PUSH_MIN_USD must be 0 or more, got ${env.PUSH_MIN_USD}`);
 const pushMaxPerDay = num('PUSH_MAX_PER_DAY', env.PUSH_MAX_PER_DAY, 400);
 if (!(Number.isInteger(pushMaxPerDay) && pushMaxPerDay >= 1 && pushMaxPerDay <= 540)) throw new Error(`PUSH_MAX_PER_DAY must be a whole number from 1 to 540 (Montra allows 600 non-trade sends a day, and the cycles need some), got ${env.PUSH_MAX_PER_DAY}`);
 // Only wallets holding at least this many tokens are pushed (the site's MIN_HOLD); 0 pushes any

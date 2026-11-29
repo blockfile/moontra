@@ -73,13 +73,15 @@ test('the trigger defaults to every $20 of MONTRA, checked every minute; a mode 
   for (const bad of ['0', '-1', 'one']) assert.throws(() => load({ CLAIM_EVERY_HYPE: bad }), /CLAIM_EVERY_HYPE/, bad);
 });
 
-test('pushing holders\' rewards is on by default: every 3 min at most, $0.05 a holder, 40 a send, 400 a day', () => {
+test('pushing holders\' rewards is on by default: every 4 min at most (360 a day, inside the 400), to every holder owed anything, 40 a send', () => {
   const c = load();
-  assert.deepEqual([c.pushEnabled, c.pushEveryMin, c.pushMinUsd, c.pushBatch, c.pushMaxPerDay, c.holdersFromBlock], [true, 3, 0.05, 40, 400, null]);
+  assert.deepEqual([c.pushEnabled, c.pushEveryMin, c.pushMinUsd, c.pushBatch, c.pushMaxPerDay, c.holdersFromBlock], [true, 4, 0, 40, 400, null]);
+  assert.ok((24 * 60) / c.pushEveryMin <= c.pushMaxPerDay, 'a push every interval all day stays inside the daily budget');
   const set = load({ PUSH_ENABLED: 'false', PUSH_EVERY_MIN: '5', PUSH_MIN_USD: '0.1', PUSH_BATCH: '60', PUSH_MAX_PER_DAY: '200', HOLDERS_FROM_BLOCK: '12938644' });
   assert.deepEqual([set.pushEnabled, set.pushEveryMin, set.pushMinUsd, set.pushBatch, set.pushMaxPerDay, set.holdersFromBlock], [false, 5, 0.1, 60, 200, 12938644]);
   for (const bad of ['0', '1.5', 'x']) assert.throws(() => load({ PUSH_EVERY_MIN: bad }), /PUSH_EVERY_MIN/, bad);
-  for (const bad of ['0', '-1', 'x']) assert.throws(() => load({ PUSH_MIN_USD: bad }), /PUSH_MIN_USD/, bad);
+  for (const bad of ['-1', 'x']) assert.throws(() => load({ PUSH_MIN_USD: bad }), /PUSH_MIN_USD/, bad);
+  assert.equal(load({ PUSH_MIN_USD: '0' }).pushMinUsd, 0);
   // Montra allows 600 non-trade sends a day; the cycles need some of them.
   for (const bad of ['0', '541', '1.5']) assert.throws(() => load({ PUSH_MAX_PER_DAY: bad }), /PUSH_MAX_PER_DAY/, bad);
   for (const bad of ['0', '101', 'x']) assert.throws(() => load({ PUSH_BATCH: bad }), /PUSH_BATCH/, bad);

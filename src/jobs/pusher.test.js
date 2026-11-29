@@ -259,3 +259,28 @@ test('pushable: no code or an EIP-7702 delegation; any other code is a contract'
   assert.equal(pushable(CONTRACT), false);
   assert.equal(pushable(`0xef0100${'ab'.repeat(19)}`), false);
 });
+
+test('PUSH_MIN_USD=0 (the default): every holder of 100,000+ owed anything is pushed, however little', async () => {
+  const { world, pusher, logs } = setup({
+    earned: { [H(1)]: 10n * E, [H(2)]: 1n, [H(3)]: 5n * E, [H(4)]: 3n * E },
+    held: { [H(4)]: 99_999n * E },
+    cfg: { pushMinUsd: 0 },
+  });
+  const r = await pusher.maybePush();
+  // H2 is owed 1 wei and is paid; H4 holds under 100,000 and is not.
+  assert.deepEqual(pushedTo(world)[0], [H(1), H(3), H(2)]);
+  assert.equal(r.holders, 3);
+  assert.match(logs.join('\n'), /pushed 14\.9625 MONTRA to 3 holder\(s\)/);
+});
+
+test('PUSH_MIN_USD=0 needs no price: a push goes out even when Montra\'s price is unavailable', async () => {
+  const { world, pusher } = setup({ earned: { [H(1)]: 10n * E }, cfg: { pushMinUsd: 0 }, price: null });
+  assert.equal((await pusher.maybePush()).pushed, true);
+  assert.equal(world.sent.length, 1);
+});
+
+test('PUSH_MIN_USD=0 with nobody owed anything: no send, and it says so', async () => {
+  const { world, pusher } = setup({ earned: { [H(1)]: 0n }, cfg: { pushMinUsd: 0 } });
+  assert.match((await pusher.maybePush()).reason, /no holder of 2 holding 100000\+ is owed anything yet/);
+  assert.equal(world.sent.length, 0);
+});

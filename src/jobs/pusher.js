@@ -12,11 +12,11 @@
 //     send or an unfinished cycle means no push this minute (its nonce is not ours to take);
 //   - at most every PUSH_EVERY_MIN minutes and PUSH_MAX_PER_DAY times in 24 h, counted from the
 //     ledger, so a restart keeps the pace (Montra allows 600 non-trade sends a day);
-//   - every holder whose earned share is worth PUSH_MIN_USD at MONTRA's price and who holds at
-//     least PUSH_MIN_HOLD tokens (the site's 100,000 minimum), biggest first, PUSH_BATCH a send;
-//     only wallets with no code or an EIP-7702 delegation, the ones the token pays (a contract
-//     claims for itself). No price, no push. The token still credits every holder pro rata, so a
-//     smaller holder's share waits in the token for them to claim on Montra.
+//   - every holder of at least PUSH_MIN_HOLD tokens (the site's 100,000 minimum) who is owed
+//     anything, biggest first, PUSH_BATCH a send; with PUSH_MIN_USD above 0, only those owed that
+//     much at MONTRA's price (and then no price, no push). Only wallets with no code or an EIP-7702
+//     delegation, the ones the token pays (a contract claims for itself). The token still credits
+//     every holder pro rata, so a smaller holder's share waits in the token for them to claim.
 // Each push is one send on the ledger (cycle 'push'), so a crash between signing and the receipt is
 // settled on the next minute or tick like any other send. A dry run says what it would push and
 // sends nothing.
@@ -95,16 +95,18 @@ function createPusher({ config, repo, chain, getPriceUsd, getLaunchBlock = async
     return addresses.map((a) => codes.get(a));
   }
 
-  // Who is owed at least PUSH_MIN_USD, holds PUSH_MIN_HOLD and can be pushed, biggest first,
-  // PUSH_BATCH of them.
+  // Who holds PUSH_MIN_HOLD, is owed anything (or PUSH_MIN_USD, if set) and can be pushed, biggest
+  // first, PUSH_BATCH of them.
   const minHoldRaw = parseUnits(String(config.pushMinHold ?? 0), config.tokenDecimals ?? 18);
+  const minUsd = config.pushMinUsd ?? 0;
+  const enough = (earnedRaw, priceUsd) => earnedRaw > 0n && (minUsd === 0 || ui(earnedRaw) * priceUsd >= minUsd);
   async function planBatch(priceUsd) {
     const holders = await repo.getHolders(token);
     if (!holders.length) return { batch: [], considered: 0 };
     const earned = await callMany(chain.read, holders.map((a) => ({ to: token, iface: TOKEN, fn: 'earned', args: [a] })), reads);
     let owed = holders
       .map((address, i) => ({ address, earned: BigInt(earned[i][0]) }))
-      .filter((x) => x.earned > 0n && ui(x.earned) * priceUsd >= config.pushMinUsd)
+      .filter((x) => enough(x.earned, priceUsd))
       .sort((a, b) => (b.earned > a.earned ? 1 : b.earned < a.earned ? -1 : 0));
     if (minHoldRaw > 0n && owed.length) {
       await sleep(readPauseMs);
@@ -146,14 +148,16 @@ function createPusher({ config, repo, chain, getPriceUsd, getLaunchBlock = async
     const fromBlock = config.holdersFromBlock ?? await getLaunchBlock().catch(() => null);
     await syncHolders({ read: chain.read, repo, token, fromBlock, log });
 
+    // The price is needed only for a USD minimum; otherwise it is only for the log.
     let priceUsd = null;
-    try { priceUsd = await getPriceUsd(); } catch (err) { warn(`push: ${config.quoteSymbol} price unavailable: ${err.message}`); }
-    if (!(typeof priceUsd === 'number' && Number.isFinite(priceUsd) && priceUsd > 0)) return skip(`${config.quoteSymbol} price unavailable; no push without one`);
+    try { priceUsd = await getPriceUsd(); } catch (err) { if (minUsd > 0) warn(`push: ${config.quoteSymbol} price unavailable: ${err.message}`); }
+    const priced = typeof priceUsd === 'number' && Number.isFinite(priceUsd) && priceUsd > 0;
+    if (minUsd > 0 && !priced) return skip(`${config.quoteSymbol} price unavailable; no push without one (PUSH_MIN_USD is ${minUsd})`);
 
-    const { batch, considered } = await planBatch(priceUsd);
-    if (!batch.length) return skip(`no holder of ${considered} holding ${config.pushMinHold ?? 0}+ is owed $${config.pushMinUsd} yet`);
+    const { batch, considered } = await planBatch(priced ? priceUsd : 0);
+    if (!batch.length) return skip(`no holder of ${considered} holding ${config.pushMinHold ?? 0}+ is owed ${minUsd > 0 ? `$${minUsd}` : 'anything'} yet`);
     const total = batch.reduce((s, x) => s + x.earned, 0n);
-    const what = `${ui(total).toFixed(4)} ${config.quoteSymbol} ($${(ui(total) * priceUsd).toFixed(2)}) to ${batch.length} holder(s)`;
+    const what = `${ui(total).toFixed(4)} ${config.quoteSymbol}${priced ? ` ($${(ui(total) * priceUsd).toFixed(2)})` : ''} to ${batch.length} holder(s)`;
     if (chain.dryRun) {
       log(`dry run: would push ${what}`);
       return { pushed: false, dryRun: true, holders: batch.length, amount: ui(total) };
