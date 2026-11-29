@@ -2,7 +2,7 @@
   "name": "moontra",
   "version": "1.0.0",
   "private": true,
-  "description": "Rewards bot and stats API for Moontra on Montra (Elysium): claims the dev wallet's MONTRA creator fees, streams 70% to holders through the token, buys and burns Moontra with 20%, and keeps 10% as HYPE gas.",
+  "description": "Rewards bot and stats API for Moontra on Montra (Elysium): claims the dev wallet's MONTRA creator fees, streams 50% to holders through the token, buys and burns Moontra with 40%, and pays 10% to the dev.",
   "type": "commonjs",
   "main": "server.js",
   "scripts": {

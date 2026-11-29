@@ -132,9 +132,11 @@ DRY_RUN=true
 MONTRA_ADDRESS=0x063f7cc5339f92a5fd7baf3d22233044fda1f327
 QUOTE_SYMBOL=MONTRA
 
-REWARD_PCT=70        # streamed to holders as MONTRA, through the Moontra token
-BURN_PCT=20          # buys Moontra back and sends it to 0x...dEaD
-GAS_PCT=10           # swapped to HYPE, kept in this wallet, pays gas
+REWARD_PCT=50        # streamed to holders as MONTRA, through the Moontra token
+BURN_PCT=40          # buys Moontra back and sends it to 0x...dEaD
+GAS_PCT=0            # no gas leg: fund this wallet's HYPE by hand
+# The dev cut is the remainder, 10%. Blank keeps it in this hot wallet; a cold address is safer.
+DEV_PAYOUT_ADDRESS=
 
 TRIGGER_MODE=accumulation
 CLAIM_EVERY_USD=25
@@ -363,8 +365,8 @@ curl -s https://api.example.com/stats | head -c 200
 ## Operational watch-list
 
 - **Wallet HYPE.** Watch `wallet.hypeBalance` against `gasReserveHype` in `GET /status`; below the
-  reserve, cycles refuse to start rather than claiming and failing to pay out. The 10% gas leg keeps
-  it topped up once cycles run.
+  reserve, cycles refuse to start rather than claiming and failing to pay out. With `GAS_PCT=0`
+  nothing refills it: top it up by hand. A cycle costs roughly five sends.
 - **`feeRecipientOk`.** If this flips to `false`, the pool is paying someone else. Treat the key as
   compromised: whoever holds it can redirect the fee stream for good.
 - **`failedLegs`.** A failed leg leaves its share in the wallet as MONTRA until `scripts/recover.js`

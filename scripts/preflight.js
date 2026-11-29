@@ -120,34 +120,40 @@ async function runChecks({ ctx, config, walletAddress = null, fetchQuotePrice, f
     }
   }
 
-  // the two swap quotes, on 20% and 10% of the claimable (or 100 MONTRA if nothing is claimable)
+  // the two swap quotes, on the burn and gas shares of the claimable (or 100 MONTRA if nothing is
+  // claimable). A share set to 0% never swaps, so its route cannot block going live.
   const sample = parseUnits('100', config.quoteDecimals);
   const split = claimableKnown && claimable > 0n ? splitClaim(claimable, config) : null;
   const pick = (share) => (split && split[share] > 0n ? split[share] : sample);
   const basis = (share) => (split && split[share] > 0n ? `${ui(split[share])} ${sym}` : `${ui(sample)} ${sym} (nothing claimable)`);
 
-  if (launch && addresses) {
+  const swapCheck = async ({ label, pctKey, pct, unused, quote }) => {
+    if (!(pct > 0)) return add(INFO, label, `not needed: ${pctKey} is 0, so ${unused}`);
+    if (!launch || !addresses) return add(BAD, label, 'not checked: no launch');
     try {
-      const amountIn = pick('burn');
-      const out = await quoteExactIn(ctx.read, addresses.router, { key: launch.moontra.key, zeroForOne: buyDirection(launch.moontra.quoteIsCurrency0), amountIn });
+      await quote();
+    } catch (err) {
+      add(BAD, label, msg(err));
+    }
+  };
+
+  await swapCheck({
+    label: 'burn quote', pctKey: 'BURN_PCT', pct: config.burnPct, unused: 'no cycle buys back',
+    quote: async () => {
+      const out = await quoteExactIn(ctx.read, addresses.router, { key: launch.moontra.key, zeroForOne: buyDirection(launch.moontra.quoteIsCurrency0), amountIn: pick('burn') });
       if (out > 0n) add(OK, 'burn quote', `${basis('burn')} buys ${formatUnits(out, config.tokenDecimals)} ${config.tokenSymbol}`);
       else add(BAD, 'burn quote', `${basis('burn')} quotes 0 ${config.tokenSymbol}`);
-    } catch (err) {
-      add(BAD, 'burn quote', msg(err));
-    }
-    try {
-      const amountIn = pick('gas');
+    },
+  });
+  await swapCheck({
+    label: 'gas route', pctKey: 'GAS_PCT', pct: config.gasPct, unused: 'no cycle sells for HYPE; top the wallet up with HYPE by hand',
+    quote: async () => {
       const path = gasPath(launch.montraPool, { fee: config.gasPoolFee, tickSpacing: config.gasPoolTickSpacing });
-      const out = await quoteRoute(ctx.read, addresses.quoter, { currencyIn: config.quoteAddress, path, amountIn });
+      const out = await quoteRoute(ctx.read, addresses.quoter, { currencyIn: config.quoteAddress, path, amountIn: pick('gas') });
       if (out > 0n) add(OK, 'gas route', `${basis('gas')} sells for ${formatEther(out)} HYPE`);
       else add(BAD, 'gas route', `${basis('gas')} quotes 0 HYPE`);
-    } catch (err) {
-      add(BAD, 'gas route', msg(err));
-    }
-  } else {
-    add(BAD, 'burn quote', 'not checked: no launch');
-    add(BAD, 'gas route', 'not checked: no launch');
-  }
+    },
+  });
 
   // Montra's API
   try {

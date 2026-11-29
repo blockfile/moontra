@@ -2,10 +2,10 @@
 // One reward cycle:
 //   pre-checks          the pool still pays this wallet; enough HYPE for gas; something to claim
 //   claim               LaunchHook.claim → MONTRA in the wallet (amount from the hook's log)
-//     reward  (70%)     MONTRA → the Moontra token, distribute(): streamed to every holder over an hour
-//     buyback (20%)     MONTRA → Moontra in its own pool, delivered to 0x…dEaD
-//     gas     (10%)     MONTRA → KNTQ → HYPE, kept for the bot's own gas
-//     dev  (remainder)  forwarded to DEV_PAYOUT_ADDRESS, or left in the wallet
+//     reward  (50%)     MONTRA → the Moontra token, distribute(): streamed to every holder over an hour
+//     buyback (40%)     MONTRA → Moontra in its own pool, delivered to 0x…dEaD
+//     gas      (0%)     MONTRA → KNTQ → HYPE, kept for the bot's own gas (skipped while GAS_PCT is 0)
+//     dev  (remainder)  10%: forwarded to DEV_PAYOUT_ADDRESS, or left in the wallet
 // Holders first: their leg never swaps, so a bad price cannot block it. Every leg records a step;
 // a failed leg leaves its share in the wallet and the next leg still runs. A send that may have
 // gone out stops the cycle unfinished (status 'running'), to be settled and resumed, never failed.

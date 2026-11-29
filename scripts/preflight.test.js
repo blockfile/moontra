@@ -64,6 +64,29 @@ test('an unreachable Montra API fails its line without throwing', async () => {
   assert.match(line(r, 'montra api').text, /boom/);
 });
 
+test('a split with no gas share does not need the gas route', async () => {
+  const { ctx, config } = setup({ routeOut: () => 0n }, testConfig({ rewardPct: 50, burnPct: 40, gasPct: 0, devPct: 10 }));
+  const r = await runChecks({ ctx, config, walletAddress: wallet.address, fetchQuotePrice, fetchTokenCard });
+  assert.equal(line(r, 'gas route').mark, '·');
+  assert.match(line(r, 'gas route').text, /GAS_PCT is 0/);
+  assert.equal(r.ok, true, JSON.stringify(r.lines));
+});
+
+test('a split with no burn share does not need the burn quote', async () => {
+  const { ctx, config } = setup({ buyOut: () => 0n }, testConfig({ rewardPct: 90, burnPct: 0, gasPct: 10, devPct: 0 }));
+  const r = await runChecks({ ctx, config, walletAddress: wallet.address, fetchQuotePrice, fetchTokenCard });
+  assert.equal(line(r, 'burn quote').mark, '·');
+  assert.match(line(r, 'burn quote').text, /BURN_PCT is 0/);
+  assert.equal(r.ok, true, JSON.stringify(r.lines));
+});
+
+test('a gas share whose route quotes 0 still blocks', async () => {
+  const { ctx, config } = setup({ routeOut: () => 0n });
+  const r = await runChecks({ ctx, config, walletAddress: wallet.address, fetchQuotePrice, fetchTokenCard });
+  assert.equal(line(r, 'gas route').mark, '✗');
+  assert.equal(r.ok, false);
+});
+
 test('present approvals are shown, and nothing is ever sent', async () => {
   const { world, ctx, config } = setup();
   world.state.allowances.set(`${A.montra}:${wallet.address}:${A.router}`, 1n);

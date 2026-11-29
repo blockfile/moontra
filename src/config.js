@@ -30,9 +30,10 @@ function address(name, v, d) {
   return getAddress(s.toLowerCase());
 }
 
-const rewardPct = num('REWARD_PCT', env.REWARD_PCT, 70);
-const burnPct = num('BURN_PCT', env.BURN_PCT, 20);
-const gasPct = num('GAS_PCT', env.GAS_PCT, 10);
+// 50% to holders, 40% buyback and burn, no gas leg; the dev cut is the remaining 10%.
+const rewardPct = num('REWARD_PCT', env.REWARD_PCT, 50);
+const burnPct = num('BURN_PCT', env.BURN_PCT, 40);
+const gasPct = num('GAS_PCT', env.GAS_PCT, 0);
 for (const [k, v] of [['REWARD_PCT', rewardPct], ['BURN_PCT', burnPct], ['GAS_PCT', gasPct]]) {
   if (!(v >= 0 && v <= 100)) throw new Error(`${k} must be between 0 and 100, got ${v}`);
 }

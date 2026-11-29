@@ -19,14 +19,14 @@ Each cycle claims whatever the Moontra pool owes the dev wallet and splits it:
 ```
 pre-checks          the pool still pays this wallet; enough HYPE for gas; something to claim
 claim               LaunchHook.claim -> MONTRA in the wallet (amount read from the hook's log)
-  reward  (70%)     MONTRA -> the Moontra token, distribute(): streamed to every holder over an hour
-  buyback (20%)     MONTRA -> Moontra in its own pool, delivered to 0x...dEaD
-  gas     (10%)     MONTRA -> KNTQ -> HYPE, kept for the bot's own gas
-  dev  (remainder)  forwarded to DEV_PAYOUT_ADDRESS, or left in the wallet
+  reward  (50%)     MONTRA -> the Moontra token, distribute(): streamed to every holder over an hour
+  buyback (40%)     MONTRA -> Moontra in its own pool, delivered to 0x...dEaD
+  gas      (0%)     MONTRA -> KNTQ -> HYPE, kept for the bot's own gas (skipped while GAS_PCT is 0)
+  dev  (remainder)  10%: forwarded to DEV_PAYOUT_ADDRESS, or left in the wallet
 ```
 
-The split is `REWARD_PCT=70`, `BURN_PCT=20`, `GAS_PCT=10`; the dev cut is whatever is left (zero at
-70/20/10). Holders go first: their leg never swaps, so a bad price cannot block their payout. A
+The split is `REWARD_PCT=50`, `BURN_PCT=40`, `GAS_PCT=0`; the dev cut is whatever is left (10% at
+50/40/0). With no gas leg, nothing buys the bot's HYPE: fund the wallet by hand. Holders go first: their leg never swaps, so a bad price cannot block their payout. A
 failed leg leaves its share in the wallet as MONTRA and the next leg still runs.
 
 Burned Moontra is sent to `0x000000000000000000000000000000000000dEaD`, which Montra's token
@@ -58,7 +58,9 @@ What to do about it:
 - The bot re-checks `LaunchHook.recipientOf(poolId)` on every poll and every cycle. `GET /status`
   reports `feeRecipientOk`; if it turns `false`, the pool is paying someone else, so treat the key as
   stolen and move whatever you still control.
-- Keep only a little HYPE in the wallet. The bot's gas comes from the 10% leg.
+- Keep only a little HYPE in the wallet, and top it up by hand: with `GAS_PCT=0` no cycle buys HYPE,
+  and a cycle refuses to start below `GAS_RESERVE_HYPE`.
+- Set `DEV_PAYOUT_ADDRESS` to a cold wallet, so the 10% dev cut does not pile up beside the key.
 - The wallet must be a plain account (an EOA), because the bot signs every transaction itself with a plain key.
 
 ## When it pays
@@ -86,14 +88,15 @@ parks it for a later distribution instead of adding it. The transfer still happe
 says `parked`. Hourly distributions keep each one well above that line.
 
 **Send budget.** A cycle is about five sends and about 1M gas. Montra counts the claim and the two
-swaps as other kinds of send; only the MONTRA transfer and `distribute()` count against the limit
-of 600 non-trade sends a day per account. Hourly that is 48 a day. An account may send 10 a minute
+swaps as other kinds of send; only the MONTRA transfers (the holders' and, with
+`DEV_PAYOUT_ADDRESS` set, the dev cut's) and `distribute()` count against the limit of 600
+non-trade sends a day per account. Hourly that is at most 72 a day. An account may send 10 a minute
 and 1,500 a day, with 4 in flight (see "Sending transactions" in Montra's docs); the bot paces itself
 under those (`SEND_PER_MIN`, `SEND_GAP_MS` and the rest).
 
 ## What holders see
 
-The 70% arrives in the Moontra token as a one-hour stream of MONTRA. Montra's keepers push it to
+The holders' 50% arrives in the Moontra token as a one-hour stream of MONTRA. Montra's keepers push it to
 ordinary wallets (no code, or an EIP-7702 delegation) once a payout is worth about $0.40, for a
 0.25% fee. Contracts and small holders claim it themselves on Montra. The bot does not push
 rewards, and there is no airdrop, no holder index and no disperser: every holder earns pro rata,
@@ -271,7 +274,7 @@ must be a number (`SLIPPAGE_PCT=0.5%` refuses). The ones that matter:
 | `TOKEN_ADDRESS` | blank | Moontra's address, set after the launch. Blank: the bot idles |
 | `WALLET_PRIVATE_KEY` | blank | the dev wallet; `bot.js` only |
 | `DRY_RUN` | `true` | simulate every send; nothing is broadcast |
-| `REWARD_PCT` / `BURN_PCT` / `GAS_PCT` | 70 / 20 / 10 | the split; the remainder is the dev cut |
+| `REWARD_PCT` / `BURN_PCT` / `GAS_PCT` | 50 / 40 / 0 | the split; the remainder (10%) is the dev cut |
 | `DEV_PAYOUT_ADDRESS` | blank | where the dev cut goes; blank keeps it in the wallet |
 | `TRIGGER_MODE` | `accumulation` | `accumulation`, `token` or `interval` |
 | `TRIGGER_SCHEDULE` / `POLL_SCHEDULE` | `0 * * * *` / `* * * * *` | when a cycle may start / how often the chain is read |

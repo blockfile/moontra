@@ -12,10 +12,10 @@ function load(env = {}) {
   return require('./config');
 }
 
-test('defaults are the approved design: 70/20/10, dry run, MONTRA, hourly trigger', () => {
+test('defaults are the approved design: 50/40/0 with a 10% dev cut, dry run, MONTRA, hourly trigger', () => {
   const c = load();
   assert.equal(c.dryRun, true);
-  assert.deepEqual([c.rewardPct, c.burnPct, c.gasPct, c.devPct], [70, 20, 10, 0]);
+  assert.deepEqual([c.rewardPct, c.burnPct, c.gasPct, c.devPct], [50, 40, 0, 10]);
   assert.equal(c.quoteAddress, '0x063F7Cc5339f92a5FD7BaF3D22233044FdA1F327');
   assert.equal(c.registry, '0xF1E2FA75422F889e565F3142bdbf60B28dce2aa7');
   assert.equal(c.deadAddress, '0x000000000000000000000000000000000000dEaD');
@@ -34,6 +34,8 @@ test('the split refuses a leg outside 0..100 and a sum over 100', () => {
   assert.throws(() => load({ BURN_PCT: '-1' }), /BURN_PCT/);
   assert.throws(() => load({ REWARD_PCT: '80', BURN_PCT: '20', GAS_PCT: '10' }), /100/);
   assert.equal(load({ REWARD_PCT: '60', BURN_PCT: '20', GAS_PCT: '10' }).devPct, 10);
+  // 0 is a setting, not a blank: it must not fall back to a default.
+  assert.deepEqual((({ gasPct, devPct }) => [gasPct, devPct])(load({ REWARD_PCT: '50', BURN_PCT: '40', GAS_PCT: '0' })), [0, 10]);
 });
 
 test('slippage must be below 100', () => {
