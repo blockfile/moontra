@@ -29,3 +29,15 @@ test('latestBlock returns numbers and the base fee', async () => {
   const rpc = fakeRpc({ eth_getBlockByNumber: () => ({ number: '0x64', timestamp: '0x5f5e100', baseFeePerGas: '0x1dcd6500' }) });
   assert.deepEqual(await latestBlock(rpc), { number: 100, timestamp: 100000000, baseFeePerGas: 500000000n });
 });
+
+test('callMany reads `chunk` calls a request with `pauseMs` between requests, in order', async () => {
+  const batches = [];
+  const base = fakeRpc({ eth_call: ethCallHandler({ [TOKEN]: { iface: ERC20, fns: { balanceOf: ([a]) => [BigInt(a)] } } }) });
+  const rpc = { ...base, batch: async (reqs) => { batches.push(reqs.length); return base.batch(reqs); } };
+  const pauses = [];
+  const calls = Array.from({ length: 45 }, (_, i) => ({ to: TOKEN, iface: ERC20, fn: 'balanceOf', args: [`0x${(i + 1).toString(16).padStart(40, '0')}`] }));
+  const out = await callMany(rpc, calls, { chunk: 20, pauseMs: 600, sleep: async (ms) => { pauses.push(ms); } });
+  assert.deepEqual(batches, [20, 20, 5]);
+  assert.deepEqual(pauses, [600, 600]);
+  assert.deepEqual(out.map((r) => Number(r[0])), Array.from({ length: 45 }, (_, i) => i + 1));
+});

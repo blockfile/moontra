@@ -31,6 +31,10 @@ const DAY_MS = 86_400_000;
 const WINDOW_BLOCKS = 10_000; // Montra's RPC: 10,000 blocks a query (docs 2194)
 const SAFETY_BLOCKS = 12; // reads served by nodes a block apart (docs 2160)
 const MAX_WINDOWS = 20; // a backfill catches up at most this many windows a minute
+// Reads a holder at a time add up: 20 calls a request, 600 ms apart, stays near 30 a second, under
+// a provider's per-second limit (QuickNode's plan: 50 a second, each call in a batch counted).
+const READ_CHUNK = 20;
+const READ_PAUSE_MS = 600;
 
 // No code, or an EIP-7702 delegation (0xef0100 + address): the wallets pushRewards pays.
 const pushable = (code) => code === '0x' || /^0xef0100[0-9a-f]{40}$/i.test(String(code));
@@ -63,7 +67,9 @@ async function syncHolders({ read, repo, token, fromBlock, windowBlocks = WINDOW
 }
 
 function createPusher({ config, repo, chain, getPriceUsd, getLaunchBlock = async () => null, now = Date.now,
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms)), readChunk = READ_CHUNK, readPauseMs = READ_PAUSE_MS,
   log = (m) => console.log(`[moontra-bot] ${m}`), warn = (m) => console.warn(`[moontra-bot] ${m}`) }) {
+  const reads = { chunk: readChunk, pauseMs: readPauseMs, sleep };
   const state = { lastPush: null, lastSkip: null, lastPushAt: null };
   const codes = new Map(); // address -> code, read once per process
   const ui = (raw) => Number(formatUnits(raw, config.quoteDecimals));
@@ -80,8 +86,9 @@ function createPusher({ config, repo, chain, getPriceUsd, getLaunchBlock = async
 
   async function codesOf(addresses) {
     const missing = addresses.filter((a) => !codes.has(a));
-    for (let i = 0; i < missing.length; i += 50) {
-      const chunk = missing.slice(i, i + 50);
+    for (let i = 0; i < missing.length; i += readChunk) {
+      if (i > 0) await sleep(readPauseMs);
+      const chunk = missing.slice(i, i + readChunk);
       const out = await chain.read.batch(chunk.map((a) => ({ method: 'eth_getCode', params: [a, 'latest'] })));
       out.forEach((o, j) => { if (!o.error && typeof o.result === 'string') codes.set(chunk[j], o.result); });
     }
@@ -94,13 +101,15 @@ function createPusher({ config, repo, chain, getPriceUsd, getLaunchBlock = async
   async function planBatch(priceUsd) {
     const holders = await repo.getHolders(token);
     if (!holders.length) return { batch: [], considered: 0 };
-    const earned = await callMany(chain.read, holders.map((a) => ({ to: token, iface: TOKEN, fn: 'earned', args: [a] })));
+    const earned = await callMany(chain.read, holders.map((a) => ({ to: token, iface: TOKEN, fn: 'earned', args: [a] })), reads);
     let owed = holders
       .map((address, i) => ({ address, earned: BigInt(earned[i][0]) }))
       .filter((x) => x.earned > 0n && ui(x.earned) * priceUsd >= config.pushMinUsd)
       .sort((a, b) => (b.earned > a.earned ? 1 : b.earned < a.earned ? -1 : 0));
     if (minHoldRaw > 0n && owed.length) {
-      const bal = await callMany(chain.read, owed.map((x) => ({ to: token, iface: TOKEN, fn: 'balanceOf', args: [x.address] })));
+      await sleep(readPauseMs);
+      const bal = await callMany(chain.read, owed.map((x) => ({ to: token, iface: TOKEN, fn: 'balanceOf', args: [x.address] })), reads);
+      await sleep(readPauseMs);
       owed = owed.filter((x, i) => BigInt(bal[i][0]) >= minHoldRaw);
     }
     const code = await codesOf(owed.map((x) => x.address));

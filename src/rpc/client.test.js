@@ -205,3 +205,29 @@ test('a send answered -32005 with no data is still never retried', async () => {
   await assert.rejects(rpc.call('eth_sendRawTransaction', ['0x00']), (e) => e instanceof RpcError && e.code === -32005);
   assert.equal(n, 1);
 });
+
+test('another provider\'s rate limit (QuickNode: -32007, "50/second request limit reached") is retried for reads, in a call and per batch item', async () => {
+  const clock = fakeClock();
+  let n = 0;
+  const f = fakeFetch([(url, init) => {
+    n += 1;
+    const body = JSON.parse(init.body);
+    if (n === 1) return { json: { jsonrpc: '2.0', id: body.id, error: { code: -32007, message: '50/second request limit reached - reduce calls per second or upgrade your plan' } } };
+    if (n === 2) return { json: { jsonrpc: '2.0', id: body.id, error: { code: -32000, message: 'request limit reached' } } };
+    if (n === 4) return { json: body.map((b, i) => (i === 0 ? { jsonrpc: '2.0', id: b.id, error: { code: -32007, message: '50/second request limit reached' } } : { jsonrpc: '2.0', id: b.id, result: '0x2' })) };
+    return rpcOk('0x1')(url, init);
+  }]);
+  const rpc = createRpc({ url: 'https://x.invalid', fetchImpl: f, sleep: clock.sleep });
+  assert.equal(await rpc.call('eth_blockNumber'), '0x1');
+  assert.equal(n, 3, 'two refusals, then the answer');
+  const out = await rpc.batch([{ method: 'eth_call', params: [] }, { method: 'eth_call', params: [] }]);
+  assert.deepEqual(out.map((o) => o.result), ['0x1', '0x2'], 'the limited item alone was re-sent and merged back');
+});
+
+test('a send answered with another provider\'s rate limit is still never retried', async () => {
+  let n = 0;
+  const f = fakeFetch([(url, init) => { n += 1; return { json: { jsonrpc: '2.0', id: JSON.parse(init.body).id, error: { code: -32007, message: '50/second request limit reached' } } }; }]);
+  const rpc = createRpc({ url: 'https://x.invalid', fetchImpl: f, sleep: async () => {} });
+  await assert.rejects(rpc.call('eth_sendRawTransaction', ['0x02']), (e) => e.code === -32007);
+  assert.equal(n, 1);
+});

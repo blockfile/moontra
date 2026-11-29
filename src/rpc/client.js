@@ -26,10 +26,13 @@ const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // names none is a node too busy for that call (docs 2204): live, it answers
 // { code: -32005, message: "this RPC is busy; try again in a second" } with no data.
 // Callers retry only reads, so this never re-sends a transaction.
+// Another provider's limit (RPC_URL may be a node of one's own, such as QuickNode's) is a rate
+// limit too: -32007, or its message ("50/second request limit reached"). Reads only are retried.
+const PROVIDER_LIMIT = /request limit reached|rate limit|too many requests/i;
 function isRateLimit(err) {
   if (!(err instanceof RpcError)) return false;
-  if (err.code === 429) return true;
-  if (err.code !== -32005) return false;
+  if (err.code === 429 || err.code === -32007) return true;
+  if (err.code !== -32005) return PROVIDER_LIMIT.test(err.message || '');
   const montra = err.data && typeof err.data === 'object' ? err.data.montra : undefined;
   return montra === undefined || RATE_LIMIT_CODES.has(montra);
 }

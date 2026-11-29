@@ -26,10 +26,13 @@ async function callView(rpc, opts) {
   }
 }
 
-async function callMany(rpc, calls, { blockTag = 'latest' } = {}) {
+// `chunk` calls a request, `pauseMs` between requests: a provider that counts every call in a
+// batch against a per-second limit (QuickNode: 50 a second) is kept under it.
+async function callMany(rpc, calls, { blockTag = 'latest', chunk: size = 50, pauseMs = 0, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
   const results = [];
-  for (let i = 0; i < calls.length; i += 50) {
-    const chunk = calls.slice(i, i + 50);
+  for (let i = 0; i < calls.length; i += size) {
+    if (i > 0 && pauseMs > 0) await sleep(pauseMs);
+    const chunk = calls.slice(i, i + size);
     const out = await rpc.batch(chunk.map((c) => ({ method: 'eth_call', params: [txFor(c), c.blockTag || blockTag] })));
     out.forEach((o, j) => {
       if (o.error) throw withRevert(o.error);

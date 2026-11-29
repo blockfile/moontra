@@ -92,7 +92,7 @@ function setup({ earned = {}, code = {}, held = {}, head = 500, cfg = {}, cycles
   const config = testConfig({ pushEnabled: true, pushEveryMin: 3, pushMinUsd: 0.05, pushMaxPerDay: 400, pushMinHold: 100_000, pushBatch: 40, holdersFromBlock: null, ...cfg });
   const ctx = testContext({ world, wallet, repo, config, clock });
   const logs = [];
-  const make = () => createPusher({ config, repo, chain: ctx, getPriceUsd: async () => price, getLaunchBlock: async () => LAUNCH, now: clock.now, log: (m) => logs.push(m), warn: (m) => logs.push(`WARN ${m}`) });
+  const make = () => createPusher({ config, repo, chain: ctx, getPriceUsd: async () => price, getLaunchBlock: async () => LAUNCH, now: clock.now, sleep: async () => {}, log: (m) => logs.push(m), warn: (m) => logs.push(`WARN ${m}`) });
   return { world, repo, ctx, clock, owed, logs, pusher: make(), make };
 }
 
