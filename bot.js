@@ -207,7 +207,7 @@ async function main() {
           },
           warn,
         });
-        log(`pushing holders' rewards: every ${config.pushEveryMin} min at most, to holders owed $${config.pushMinUsd}+, ${config.pushBatch} a send, ${config.pushMaxPerDay} sends a day at most`);
+        log(`pushing holders' rewards: every ${config.pushEveryMin} min at most, to holders of ${config.pushMinHold}+ ${config.tokenSymbol} owed $${config.pushMinUsd}+, ${config.pushBatch} a send, ${config.pushMaxPerDay} sends a day at most`);
       }
     }
   } catch (err) {

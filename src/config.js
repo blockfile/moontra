@@ -58,6 +58,10 @@ const pushMinUsd = num('PUSH_MIN_USD', env.PUSH_MIN_USD, 0.05);
 if (!(pushMinUsd > 0)) throw new Error(`PUSH_MIN_USD must be above 0, got ${env.PUSH_MIN_USD}`);
 const pushMaxPerDay = num('PUSH_MAX_PER_DAY', env.PUSH_MAX_PER_DAY, 400);
 if (!(Number.isInteger(pushMaxPerDay) && pushMaxPerDay >= 1 && pushMaxPerDay <= 540)) throw new Error(`PUSH_MAX_PER_DAY must be a whole number from 1 to 540 (Montra allows 600 non-trade sends a day, and the cycles need some), got ${env.PUSH_MAX_PER_DAY}`);
+// Only wallets holding at least this many tokens are pushed (the site's MIN_HOLD); 0 pushes any
+// holder. The token itself still credits every holder pro rata: a smaller holder claims on Montra.
+const pushMinHold = num('PUSH_MIN_HOLD', env.PUSH_MIN_HOLD, 100_000);
+if (!(pushMinHold >= 0)) throw new Error(`PUSH_MIN_HOLD must be 0 or more, got ${env.PUSH_MIN_HOLD}`);
 const pushBatch = num('PUSH_BATCH', env.PUSH_BATCH, 40);
 if (!(Number.isInteger(pushBatch) && pushBatch >= 1 && pushBatch <= 100)) throw new Error(`PUSH_BATCH must be a whole number from 1 to 100, got ${env.PUSH_BATCH}`);
 // Where the holder index begins; blank begins it at the token's launch block from Montra's API.
@@ -136,6 +140,7 @@ const config = {
   pushEveryMin,
   pushMinUsd,
   pushMaxPerDay,
+  pushMinHold,
   pushBatch,
   holdersFromBlock,
 };

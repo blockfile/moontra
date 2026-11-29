@@ -12,13 +12,15 @@
 //     send or an unfinished cycle means no push this minute (its nonce is not ours to take);
 //   - at most every PUSH_EVERY_MIN minutes and PUSH_MAX_PER_DAY times in 24 h, counted from the
 //     ledger, so a restart keeps the pace (Montra allows 600 non-trade sends a day);
-//   - every holder whose earned share is worth PUSH_MIN_USD at MONTRA's price, biggest first,
-//     PUSH_BATCH a send; only wallets with no code or an EIP-7702 delegation, the ones the token
-//     pays (a contract claims for itself). No price, no push.
+//   - every holder whose earned share is worth PUSH_MIN_USD at MONTRA's price and who holds at
+//     least PUSH_MIN_HOLD tokens (the site's 100,000 minimum), biggest first, PUSH_BATCH a send;
+//     only wallets with no code or an EIP-7702 delegation, the ones the token pays (a contract
+//     claims for itself). No price, no push. The token still credits every holder pro rata, so a
+//     smaller holder's share waits in the token for them to claim on Montra.
 // Each push is one send on the ledger (cycle 'push'), so a crash between signing and the receipt is
 // settled on the next minute or tick like any other send. A dry run says what it would push and
 // sends nothing.
-const { formatUnits } = require('ethers');
+const { formatUnits, parseUnits } = require('ethers');
 const { TOKEN } = require('../montra/abi');
 const { callMany } = require('../montra/call');
 const { runStep, findLogs, settleSend } = require('../chain/steps');
@@ -86,15 +88,21 @@ function createPusher({ config, repo, chain, getPriceUsd, getLaunchBlock = async
     return addresses.map((a) => codes.get(a));
   }
 
-  // Who is owed at least PUSH_MIN_USD and can be pushed, biggest first, PUSH_BATCH of them.
+  // Who is owed at least PUSH_MIN_USD, holds PUSH_MIN_HOLD and can be pushed, biggest first,
+  // PUSH_BATCH of them.
+  const minHoldRaw = parseUnits(String(config.pushMinHold ?? 0), config.tokenDecimals ?? 18);
   async function planBatch(priceUsd) {
     const holders = await repo.getHolders(token);
     if (!holders.length) return { batch: [], considered: 0 };
     const earned = await callMany(chain.read, holders.map((a) => ({ to: token, iface: TOKEN, fn: 'earned', args: [a] })));
-    const owed = holders
+    let owed = holders
       .map((address, i) => ({ address, earned: BigInt(earned[i][0]) }))
       .filter((x) => x.earned > 0n && ui(x.earned) * priceUsd >= config.pushMinUsd)
       .sort((a, b) => (b.earned > a.earned ? 1 : b.earned < a.earned ? -1 : 0));
+    if (minHoldRaw > 0n && owed.length) {
+      const bal = await callMany(chain.read, owed.map((x) => ({ to: token, iface: TOKEN, fn: 'balanceOf', args: [x.address] })));
+      owed = owed.filter((x, i) => BigInt(bal[i][0]) >= minHoldRaw);
+    }
     const code = await codesOf(owed.map((x) => x.address));
     const batch = owed.filter((x, i) => code[i] !== undefined && pushable(code[i])).slice(0, config.pushBatch);
     return { batch, considered: holders.length };
@@ -134,7 +142,7 @@ function createPusher({ config, repo, chain, getPriceUsd, getLaunchBlock = async
     if (!(typeof priceUsd === 'number' && Number.isFinite(priceUsd) && priceUsd > 0)) return skip(`${config.quoteSymbol} price unavailable; no push without one`);
 
     const { batch, considered } = await planBatch(priceUsd);
-    if (!batch.length) return skip(`no holder of ${considered} is owed $${config.pushMinUsd} yet`);
+    if (!batch.length) return skip(`no holder of ${considered} holding ${config.pushMinHold ?? 0}+ is owed $${config.pushMinUsd} yet`);
     const total = batch.reduce((s, x) => s + x.earned, 0n);
     const what = `${ui(total).toFixed(4)} ${config.quoteSymbol} ($${(ui(total) * priceUsd).toFixed(2)}) to ${batch.length} holder(s)`;
     if (chain.dryRun) {
@@ -163,7 +171,7 @@ function createPusher({ config, repo, chain, getPriceUsd, getLaunchBlock = async
 
   function getState() {
     return {
-      enabled: config.pushEnabled, everyMin: config.pushEveryMin, minUsd: config.pushMinUsd,
+      enabled: config.pushEnabled, everyMin: config.pushEveryMin, minUsd: config.pushMinUsd, minHold: config.pushMinHold,
       maxPerDay: config.pushMaxPerDay, batch: config.pushBatch, lastPush: state.lastPush, lastSkip: state.lastSkip,
     };
   }

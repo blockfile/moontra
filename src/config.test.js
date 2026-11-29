@@ -6,7 +6,7 @@ const OWNED = ['TOKEN_ADDRESS', 'DRY_RUN', 'WALLET_PRIVATE_KEY', 'REWARD_PCT', '
   'TRIGGER_MODE', 'DEV_PAYOUT_ADDRESS', 'EXPLORER_TX_BASE', 'CORS_ORIGINS', 'RPC_URL', 'SEND_RPC_URL', 'MONTRA_ADDRESS',
   'GAS_RESERVE_HYPE', 'CLAIM_EVERY_USD', 'BOT_PORT', 'PAYOUTS_FROM_BLOCK', 'PAYOUTS_SYNC_MS', 'CLAIM_EVERY_HYPE',
   'CLAIM_EVERY_TOKENS', 'TRIGGER_SCHEDULE', 'POLL_SCHEDULE', 'PUSH_ENABLED', 'PUSH_EVERY_MIN', 'PUSH_MIN_USD',
-  'PUSH_MAX_PER_DAY', 'PUSH_BATCH', 'HOLDERS_FROM_BLOCK'];
+  'PUSH_MAX_PER_DAY', 'PUSH_BATCH', 'HOLDERS_FROM_BLOCK', 'PUSH_MIN_HOLD'];
 function load(env = {}) {
   for (const k of OWNED) delete process.env[k];
   Object.assign(process.env, env);
@@ -85,6 +85,11 @@ test('pushing holders\' rewards is on by default: every 3 min at most, $0.05 a h
   for (const bad of ['0', '101', 'x']) assert.throws(() => load({ PUSH_BATCH: bad }), /PUSH_BATCH/, bad);
   for (const bad of ['-1', '1.5', 'x']) assert.throws(() => load({ HOLDERS_FROM_BLOCK: bad }), /HOLDERS_FROM_BLOCK/, bad);
   assert.throws(() => load({ PUSH_ENABLED: 'maybe' }), /PUSH_ENABLED/);
+  // Only holders of 100,000 tokens are pushed, the site's MIN_HOLD; 0 pushes any holder.
+  assert.equal(load().pushMinHold, 100_000);
+  assert.equal(load({ PUSH_MIN_HOLD: '0' }).pushMinHold, 0);
+  assert.equal(load({ PUSH_MIN_HOLD: '250000' }).pushMinHold, 250_000);
+  for (const bad of ['-1', 'x']) assert.throws(() => load({ PUSH_MIN_HOLD: bad }), /PUSH_MIN_HOLD/, bad);
 });
 
 test('addresses are validated and checksummed', () => {

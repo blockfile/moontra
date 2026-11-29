@@ -125,8 +125,13 @@ under the cycle's run flag, so it never sends beside a cycle, a resume or a reco
   logs since `HOLDERS_FROM_BLOCK` (blank: the launch block from Montra's API), with a cursor like the
   payout index's.
 - It reads every holder's `earned()` and pushes everyone owed at least `PUSH_MIN_USD` ($0.05) at
-  MONTRA's price, biggest first, `PUSH_BATCH` (40) a send, in one `pushRewards` call. Only wallets
-  with no code or an EIP-7702 delegation: the token pays those; a contract claims for itself.
+  MONTRA's price who holds at least `PUSH_MIN_HOLD` (100,000) MOONTRA, the site's minimum, biggest
+  first, `PUSH_BATCH` (40) a send, in one `pushRewards` call. Only wallets with no code or an
+  EIP-7702 delegation: the token pays those; a contract claims for itself.
+- The minimum is the bot's, not the token's. Montra's token credits every holder pro rata and has
+  no way to exclude one, so a holder under 100,000 still earns their (small) share; it waits in the
+  token for them to claim on Montra, and the bot spends no gas on it. On 29 Nov 2026, 38 of the 39
+  rewarded holders held 100,000 or more; the other held under 1 MOONTRA.
 - At most every `PUSH_EVERY_MIN` (3) minutes and `PUSH_MAX_PER_DAY` (400) times in 24 h, counted
   from the ledger, so a restart keeps the pace. `pushRewards` counts against Montra's 600 non-trade
   sends a day, and the cycles need the rest.
@@ -350,6 +355,7 @@ must be a number (`SLIPPAGE_PCT=0.5%` refuses). The ones that matter:
 | `PUSH_ENABLED` | true | push holders' earned MONTRA into their wallets (false: leave it to Montra's keepers) |
 | `PUSH_EVERY_MIN` / `PUSH_MAX_PER_DAY` | 3 / 400 | at most one push this often / this many in 24 h (1 to 540) |
 | `PUSH_MIN_USD` / `PUSH_BATCH` | 0.05 / 40 | a holder is pushed once owed this much / holders per push (1 to 100) |
+| `PUSH_MIN_HOLD` | 100000 | only wallets holding this many MOONTRA are pushed (the site's MIN_HOLD); 0 pushes any holder |
 | `HOLDERS_FROM_BLOCK` | blank | where the holder index begins (blank: the launch block from Montra's API) |
 | `SLIPPAGE_PCT` | 5 | maximum slippage on both swaps |
 | `GAS_RESERVE_HYPE` | 0.01 | a cycle refuses below this much HYPE in the wallet |
