@@ -68,14 +68,15 @@ async function runChecks({ ctx, config, walletAddress = null, fetchQuotePrice, f
   let claimable = 0n;
   let claimableKnown = false;
   let priceUsd = null;
+  let hypeUsd = null;
   let quoteError = null;
-  try { priceUsd = (await fetchQuotePrice()).priceUsd; } catch (err) { quoteError = err; }
+  try { ({ priceUsd, hypeUsd } = await fetchQuotePrice()); } catch (err) { quoteError = err; }
   if (launch) {
     try {
       claimable = await claimableRaw(ctx, launch);
       claimableKnown = true;
       const amount = ui(claimable);
-      const v = shouldFire({ claimableQuote: amount, priceUsd, triggerMode: config.triggerMode, claimEveryUsd: config.claimEveryUsd, claimEveryTokens: config.claimEveryTokens, symbol: sym });
+      const v = shouldFire({ claimableQuote: amount, priceUsd, hypeUsd, triggerMode: config.triggerMode, claimEveryUsd: config.claimEveryUsd, claimEveryTokens: config.claimEveryTokens, claimEveryHype: config.claimEveryHype, symbol: sym });
       const usd = typeof priceUsd === 'number' && priceUsd > 0 ? ` ($${(amount * priceUsd).toFixed(2)})` : ' (no price)';
       add(INFO, 'claimable', `${amount} ${sym}${usd}; ${config.triggerMode} mode: ${v.fire ? 'would fire' : 'would not fire'} (${v.reason})`);
     } catch (err) {

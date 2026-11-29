@@ -29,6 +29,39 @@ test('token mode\'s threshold is CLAIM_EVERY_TOKENS and needs no price', () => {
   assert.equal(f.thresholdUsd, null);
 });
 
+// hype mode: the meter is in HYPE, the gate's own unit, so the site's bar fills to 1 HYPE
+
+const hypeCfg = { ...cfg, triggerMode: 'hype', claimEveryHype: 1 };
+
+test('hype mode serves collected, threshold and the total in HYPE', () => {
+  // 128 MONTRA x $0.25 = $32, and HYPE is $64: half a HYPE
+  const f = buildFees({ gauge: { collectedQuote: 128, priceUsd: 0.25, hypeUsd: 64, thresholdQuote: 256 }, cycles: 2, claimed: 256, cfg: hypeCfg });
+  assert.equal(f.collected, 0.5);
+  assert.equal(f.threshold, 1);
+  assert.equal(f.totalCollected, 1.5); // (256 claimed + 128 waiting) MONTRA at today's rate
+  assert.equal(f.symbol, 'HYPE');
+  assert.equal(f.collectedUsd, 32);
+  assert.equal(f.thresholdUsd, 64);
+  assert.equal(f.triggerMode, 'hype');
+});
+
+test('hype mode prices with the fetched prices when the bot stored none', () => {
+  const f = buildFees({ gauge: { collectedQuote: 128 }, priceUsd: 0.25, hypeUsd: 64, cfg: hypeCfg });
+  assert.equal(f.collected, 0.5);
+  assert.equal(f.thresholdUsd, 64);
+});
+
+test('hype mode with no price: unknown, unless nothing is waiting', () => {
+  assert.equal(buildFees({ gauge: { collectedQuote: 128, priceUsd: 0.25 }, cfg: hypeCfg }).collected, null);
+  assert.equal(buildFees({ gauge: { collectedQuote: 128, hypeUsd: 64 }, cfg: hypeCfg }).collected, null);
+  const empty = buildFees({ gauge: { collectedQuote: 0 }, cfg: hypeCfg });
+  assert.equal(empty.collected, 0);
+  assert.equal(empty.threshold, 1);
+  assert.equal(empty.totalCollected, 0);
+  assert.equal(buildFees({ gauge: { collectedQuote: 0 }, claimed: 256, cfg: hypeCfg }).totalCollected, null, 'no rate for what was claimed');
+  assert.equal(buildFees({ gauge: {}, cfg: { ...hypeCfg, tokenAddress: null } }).collected, 0);
+});
+
 test('with no price and no stored threshold, the threshold is unknown rather than guessed', () => {
   assert.equal(buildFees({ gauge: { collectedQuote: 10 }, cfg }).threshold, null);
 });

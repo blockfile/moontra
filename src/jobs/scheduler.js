@@ -1,15 +1,19 @@
 'use strict';
 
 // Decides when a cycle runs: the gauge is polled every POLL_SCHEDULE, and a cycle
-// may only start on TRIGGER_SCHEDULE.
+// may only start on TRIGGER_SCHEDULE. By default the two are the same string
+// (every minute), so every reading may fire.
 //
-// The gate is in MONTRA by default (TRIGGER_MODE=token): a cycle fires once
-// CLAIM_EVERY_TOKENS (1,500) MONTRA is claimable, the cycle size the site states.
-// TRIGGER_MODE=accumulation gates in USD instead (CLAIM_EVERY_USD).
+// The gate is in HYPE by default (TRIGGER_MODE=hype): a cycle fires once the
+// claimable MONTRA is worth CLAIM_EVERY_HYPE (1) HYPE at Montra's prices, the
+// cycle size the site states. TRIGGER_MODE=token gates on an amount of MONTRA
+// (CLAIM_EVERY_TOKENS), and accumulation on dollars (CLAIM_EVERY_USD).
 
 const cron = require('node-cron');
 const { formatUnits } = require('ethers');
 const { claimableRaw } = require('../chain/launch');
+
+const positive = (v) => typeof v === 'number' && Number.isFinite(v) && v > 0;
 
 /**
  * Pure: should this tick run a cycle?
@@ -23,20 +27,36 @@ const { claimableRaw } = require('../chain/launch');
  * TOKEN mode gates on the asset itself instead, and therefore needs no price at
  * all. That is its advantage, not a simplification: the hold above costs a whole
  * trigger interval every time the price source is unavailable, and 1 token is 1 token
- * whether or not anything can say what it is worth. It is the default here: the
- * site says a cycle fires every 1,500 MONTRA, and this gate is exactly that.
+ * whether or not anything can say what it is worth.
  *
- * @param {{claimableQuote:number, priceUsd:number|null, triggerMode:string,
- *           claimEveryUsd:number, claimEveryTokens:number, symbol:string}} args
+ * HYPE mode (the default: the site says a cycle fires every 1 HYPE) prices the
+ * claimable MONTRA in HYPE, with both prices from one answer of Montra's API. It
+ * needs both, so it holds while either is missing, as accumulation mode does;
+ * checked every minute, a hold costs a minute.
+ *
+ * @param {{claimableQuote:number, priceUsd:number|null, hypeUsd?:number|null, triggerMode:string,
+ *           claimEveryUsd:number, claimEveryTokens:number, claimEveryHype?:number, symbol:string}} args
  * @returns {{fire: boolean, reason: string, usd: number|null}}
  */
-function shouldFire({ claimableQuote, priceUsd, triggerMode, claimEveryUsd, claimEveryTokens, symbol = 'tokens' }) {
+function shouldFire({ claimableQuote, priceUsd, hypeUsd = null, triggerMode, claimEveryUsd, claimEveryTokens, claimEveryHype = 1, symbol = 'tokens' }) {
   if (!(claimableQuote > 0)) return { fire: false, reason: 'nothing claimable', usd: null };
 
-  const priced = typeof priceUsd === 'number' && Number.isFinite(priceUsd) && priceUsd > 0;
+  const priced = positive(priceUsd);
   // Computed in every mode because the site's gauge draws a dollar figure — but
-  // only `accumulation` lets it decide anything.
+  // only `accumulation` and `hype` let it decide anything.
   const opportunisticUsd = priced ? claimableQuote * priceUsd : null;
+
+  if (triggerMode === 'hype') {
+    if (!priced || !positive(hypeUsd)) {
+      return { fire: false, reason: `${priced ? 'HYPE' : symbol} price unavailable — holding rather than claiming blind`, usd: opportunisticUsd };
+    }
+    const worth = opportunisticUsd / hypeUsd;
+    const said = `${claimableQuote} ${symbol} is worth ${worth.toFixed(4)} HYPE`;
+    if (worth < claimEveryHype) {
+      return { fire: false, reason: `below the HYPE threshold (${said} < ${claimEveryHype} HYPE)`, usd: opportunisticUsd };
+    }
+    return { fire: true, reason: `HYPE threshold met (${said} >= ${claimEveryHype} HYPE)`, usd: opportunisticUsd };
+  }
 
   if (triggerMode === 'token') {
     if (claimableQuote < claimEveryTokens) {
@@ -77,10 +97,17 @@ function shouldFire({ claimableQuote, priceUsd, triggerMode, claimEveryUsd, clai
  * $100 while the bot kept waiting for 1 MONTRA (about $220): "full" long before any
  * payout could happen. Both units are recorded so a page can draw either.
  *
+ * HYPE mode's threshold is CLAIM_EVERY_HYPE at HYPE's price, and in MONTRA at
+ * MONTRA's: with a price missing, the figure it needs is null, never a guess.
+ *
  * @returns {{thresholdUsd: number|null, thresholdQuote: number|null}}
  */
-function gaugeThreshold({ triggerMode, claimEveryUsd, claimEveryTokens, priceUsd }) {
-  const priced = typeof priceUsd === 'number' && Number.isFinite(priceUsd) && priceUsd > 0;
+function gaugeThreshold({ triggerMode, claimEveryUsd, claimEveryTokens, claimEveryHype = 1, priceUsd, hypeUsd = null }) {
+  const priced = positive(priceUsd);
+  if (triggerMode === 'hype') {
+    const thresholdUsd = positive(hypeUsd) ? claimEveryHype * hypeUsd : null;
+    return { thresholdUsd, thresholdQuote: thresholdUsd !== null && priced ? thresholdUsd / priceUsd : null };
+  }
   if (triggerMode === 'token') {
     return { thresholdUsd: priced ? claimEveryTokens * priceUsd : null, thresholdQuote: claimEveryTokens };
   }
@@ -153,9 +180,11 @@ const STOPPING = 'the bot is shutting down; nothing new starts';
 
 // renewLock: async () => boolean, renewing the single-bot lock (repo.acquireBotLock); true while
 // it is ours. Without one (tests) the lock is taken as held.
-function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readClaimable, renewLock = null, cronLib = cron, log = (m) => console.log(`[moontra-bot] ${m}`), warn = (m) => console.warn(`[moontra-bot] ${m}`) }) {
+// getHypeUsd: async () => number, HYPE's USD; read only in hype mode.
+function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, getHypeUsd = async () => null, readClaimable, renewLock = null, cronLib = cron, log = (m) => console.log(`[moontra-bot] ${m}`), warn = (m) => console.warn(`[moontra-bot] ${m}`) }) {
   const readRaw = readClaimable || ((launch) => claimableRaw(chain, launch));
-  const state = { tasks: [], paused: false, isRunning: false, lastRunAt: null, lastResult: null, lastClaimable: null, lastPriceUsd: null, lastClaimableUsd: null, lastTrigger: null, startedAt: null, lockLost: null, stopping: false };
+  const hypeMode = config.triggerMode === 'hype';
+  const state = { tasks: [], paused: false, isRunning: false, lastRunAt: null, lastResult: null, lastClaimable: null, lastPriceUsd: null, lastHypeUsd: null, lastClaimableUsd: null, lastTrigger: null, startedAt: null, lockLost: null, stopping: false };
 
   // Renews the lock; null while it is ours, else why nothing may be sent now. A renewal that
   // errors refuses this one attempt; a lock another bot holds is lost for good: the scheduler stops
@@ -230,12 +259,20 @@ function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readCl
     let priceUsd = null;
     try { priceUsd = await getPriceUsd(); } catch (err) { warn(`${config.quoteSymbol} price unavailable: ${err.message}`); }
     state.lastPriceUsd = priceUsd;
-    const gate = shouldFire({ claimableQuote: claimable, priceUsd, triggerMode: config.triggerMode, claimEveryUsd: config.claimEveryUsd, claimEveryTokens: config.claimEveryTokens, symbol: config.quoteSymbol });
+    let hypeUsd = null;
+    if (hypeMode) {
+      try { hypeUsd = await getHypeUsd(); } catch (err) { warn(`HYPE price unavailable: ${err.message}`); }
+      state.lastHypeUsd = hypeUsd;
+    }
+    const gates = { triggerMode: config.triggerMode, claimEveryUsd: config.claimEveryUsd, claimEveryTokens: config.claimEveryTokens, claimEveryHype: config.claimEveryHype };
+    const gate = shouldFire({ claimableQuote: claimable, priceUsd, hypeUsd, ...gates, symbol: config.quoteSymbol });
     state.lastClaimableUsd = gate.usd;
-    const priced = typeof priceUsd === 'number' && Number.isFinite(priceUsd) && priceUsd > 0;
-    const t = gaugeThreshold({ triggerMode: config.triggerMode, claimEveryUsd: config.claimEveryUsd, claimEveryTokens: config.claimEveryTokens, priceUsd });
+    const priced = positive(priceUsd);
+    const t = gaugeThreshold({ ...gates, priceUsd, hypeUsd });
     await recordGauge({
       collectedQuote: claimable, collectedUsd: priced ? claimable * priceUsd : gate.usd, priceUsd,
+      // HYPE's price, so the public API can draw the meter in HYPE without a fetch of its own.
+      ...(hypeMode ? { hypeUsd } : {}),
       thresholdUsd: t.thresholdUsd, thresholdQuote: t.thresholdQuote, triggerMode: config.triggerMode,
       // The claimable is real chain data in every mode; 'distributing' is shown only for a live payout.
       status: gate.fire && mayFire && !config.dryRun ? 'distributing' : 'collecting',
@@ -303,9 +340,9 @@ function createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, readCl
   function getState() {
     return {
       triggerMode: config.triggerMode, pollSchedule: config.pollSchedule, triggerSchedule: config.triggerSchedule,
-      claimEveryUsd: config.claimEveryUsd, claimEveryTokens: config.claimEveryTokens,
+      claimEveryHype: config.claimEveryHype, claimEveryUsd: config.claimEveryUsd, claimEveryTokens: config.claimEveryTokens,
       paused: state.paused, isRunning: state.isRunning, lastRunAt: state.lastRunAt, lastResult: state.lastResult,
-      lastClaimable: state.lastClaimable, lastPriceUsd: state.lastPriceUsd, lastClaimableUsd: state.lastClaimableUsd,
+      lastClaimable: state.lastClaimable, lastPriceUsd: state.lastPriceUsd, lastHypeUsd: state.lastHypeUsd, lastClaimableUsd: state.lastClaimableUsd,
       lastTrigger: state.lastTrigger, startedAt: state.startedAt, lockLost: state.lockLost, stopping: state.stopping,
     };
   }

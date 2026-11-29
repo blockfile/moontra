@@ -26,10 +26,11 @@ test('a missing or malformed field is null, never 0', () => {
   assert.equal(parseCard({ priceUsd: 'x', stats: { creatorFees: '1.5' } }).feesEarned, null);
 });
 
-test('MONTRA\'s price comes from /api/config\'s quote list', () => {
-  const cfg = { quotes: [{ address: '0x0000000000000000000000000000000000000000', usd: 66 }, { address: '0x063f7cc5339f92a5fd7baf3d22233044fda1f327', usd: 0.0165 }] };
-  assert.deepEqual(parseQuotePrice(cfg, '0x063F7Cc5339f92a5FD7BaF3D22233044FdA1F327'), { priceUsd: 0.0165 });
-  assert.deepEqual(parseQuotePrice({ quotes: [] }, '0x063F7Cc5339f92a5FD7BaF3D22233044FdA1F327'), { priceUsd: null });
+test('MONTRA\'s price and HYPE\'s come from /api/config\'s quote list', () => {
+  const cfg = { quotes: [{ address: '0x0000000000000000000000000000000000000000', symbol: 'HYPE', native: true, usd: 66 }, { address: '0x063f7cc5339f92a5fd7baf3d22233044fda1f327', usd: 0.0165 }] };
+  assert.deepEqual(parseQuotePrice(cfg, '0x063F7Cc5339f92a5FD7BaF3D22233044FdA1F327'), { priceUsd: 0.0165, hypeUsd: 66 });
+  assert.deepEqual(parseQuotePrice({ quotes: [] }, '0x063F7Cc5339f92a5FD7BaF3D22233044FdA1F327'), { priceUsd: null, hypeUsd: null });
+  assert.deepEqual(parseQuotePrice({ quotes: [{ address: '0x0000000000000000000000000000000000000000', usd: 'x' }] }, '0x063F7Cc5339f92a5FD7BaF3D22233044FdA1F327'), { priceUsd: null, hypeUsd: null });
 });
 
 test('the token card is fetched by its lowercased address', async () => {

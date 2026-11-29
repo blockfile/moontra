@@ -30,10 +30,18 @@ async function fetchTokenCard({ fetchFn = fetchJson } = {}) {
   return parseCard(card, config);
 }
 
-// MONTRA's USD, from the quote list in GET /api/config.
+// HYPE, the chain's native coin, is listed at the zero address.
+const HYPE_ADDRESS = '0x0000000000000000000000000000000000000000';
+
+// MONTRA's USD and HYPE's, from the quote list in GET /api/config: one answer, so the two prices
+// the HYPE trigger compares are from the same moment.
 function parseQuotePrice(apiConfig, quoteAddress) {
-  const q = ((apiConfig && apiConfig.quotes) || []).find((x) => String(x.address).toLowerCase() === String(quoteAddress).toLowerCase());
-  return { priceUsd: q ? finite(q.usd) : null };
+  const quotes = (apiConfig && apiConfig.quotes) || [];
+  const usdOf = (address) => {
+    const q = quotes.find((x) => String(x.address).toLowerCase() === String(address).toLowerCase());
+    return q ? finite(q.usd) : null;
+  };
+  return { priceUsd: usdOf(quoteAddress), hypeUsd: usdOf(HYPE_ADDRESS) };
 }
 
 async function fetchQuotePrice({ fetchFn = fetchJson } = {}) {

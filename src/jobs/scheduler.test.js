@@ -99,6 +99,39 @@ test('token mode is NOT treated as interval mode', () => {
   assert.equal(shouldFire({ claimableQuote: 0.0001, priceUsd: 150, ...TOKEN_GATE }).fire, false);
 });
 
+// TRIGGER_MODE=hype: a cycle fires once the claimable MONTRA is worth CLAIM_EVERY_HYPE HYPE
+
+const HYPE_GATE = { triggerMode: 'hype', claimEveryHype: 1 };
+
+test('hype mode fires once the claimable MONTRA is worth 1 HYPE', () => {
+  // 256 MONTRA x $0.25 = $64, and HYPE is $64
+  const out = shouldFire({ claimableQuote: 256, priceUsd: 0.25, hypeUsd: 64, symbol: 'MONTRA', ...HYPE_GATE });
+  assert.equal(out.fire, true);
+  assert.equal(out.usd, 64);
+  assert.match(out.reason, /HYPE threshold met/);
+});
+
+test('hype mode holds below 1 HYPE and says what the claimable is worth', () => {
+  const out = shouldFire({ claimableQuote: 128, priceUsd: 0.25, hypeUsd: 64, symbol: 'MONTRA', ...HYPE_GATE });
+  assert.equal(out.fire, false);
+  assert.match(out.reason, /below the HYPE threshold \(128 MONTRA is worth 0\.5000 HYPE < 1 HYPE\)/);
+  assert.equal(out.usd, 32);
+});
+
+test('hype mode holds when either price is unavailable, rather than claiming blind', () => {
+  for (const [priceUsd, hypeUsd] of [[null, 64], [0.25, null], [0.25, 0], [Number.NaN, 64]]) {
+    const out = shouldFire({ claimableQuote: 1e9, priceUsd, hypeUsd, ...HYPE_GATE });
+    assert.equal(out.fire, false, `${priceUsd} / ${hypeUsd}`);
+    assert.match(out.reason, /price unavailable/);
+  }
+});
+
+test('hype mode reads CLAIM_EVERY_HYPE, not the token or dollar thresholds', () => {
+  const args = { claimableQuote: 256, priceUsd: 0.25, hypeUsd: 64, claimEveryTokens: 1, claimEveryUsd: 1 };
+  assert.equal(shouldFire({ ...args, triggerMode: 'hype', claimEveryHype: 2 }).fire, false, '1 HYPE worth is under a 2 HYPE gate');
+  assert.equal(shouldFire({ ...args, triggerMode: 'hype', claimEveryHype: 1 }).fire, true);
+});
+
 // The gauge measures toward the gate that actually fires
 
 test('in token mode the gauge threshold is 1 MONTRA at today\'s price, not CLAIM_EVERY_USD', () => {
@@ -111,6 +144,17 @@ test('token mode with no price still knows its threshold in MONTRA', () => {
   const t = gaugeThreshold({ triggerMode: 'token', claimEveryUsd: 100, claimEveryTokens: 1, priceUsd: null });
   assert.equal(t.thresholdUsd, null, 'no dollar figure without a price, never a guess');
   assert.equal(t.thresholdQuote, 1);
+});
+
+test('hype mode\'s gauge threshold is 1 HYPE, in dollars and in MONTRA at today\'s prices', () => {
+  const t = gaugeThreshold({ triggerMode: 'hype', claimEveryHype: 1, claimEveryUsd: 100, claimEveryTokens: 1500, priceUsd: 0.25, hypeUsd: 64 });
+  assert.equal(t.thresholdUsd, 64);
+  assert.equal(t.thresholdQuote, 256);
+});
+
+test('hype mode draws no guessed threshold while a price is missing', () => {
+  assert.deepEqual(gaugeThreshold({ triggerMode: 'hype', claimEveryHype: 1, claimEveryUsd: 100, priceUsd: 0.25, hypeUsd: null }), { thresholdUsd: null, thresholdQuote: null });
+  assert.deepEqual(gaugeThreshold({ triggerMode: 'hype', claimEveryHype: 1, claimEveryUsd: 100, priceUsd: null, hypeUsd: 64 }), { thresholdUsd: 64, thresholdQuote: null });
 });
 
 test('accumulation mode keeps its dollar threshold, and derives the MONTRA one', () => {
@@ -139,8 +183,8 @@ test('a cycle that distributed NOTHING does not move the marker', () => {
 
 // the scheduler
 
-function harness({ claimable = 10n ** 18n, price = 30, unfinished = [], orphans = [], over = {} } = {}) {
-  const gauges = []; const runs = []; const resumes = []; const settles = []; const order = [];
+function harness({ claimable = 10n ** 18n, price = 30, hype = 30, unfinished = [], orphans = [], over = {} } = {}) {
+  const gauges = []; const runs = []; const resumes = []; const settles = []; const order = []; const hypeReads = [];
   const config = { tokenAddress: '0x7a11000000000000000000000000000000007a11', quoteDecimals: 18, quoteSymbol: 'MONTRA',
     triggerMode: 'accumulation', claimEveryUsd: 25, claimEveryTokens: 1000, pollSchedule: '* * * * *', triggerSchedule: '0 * * * *', ...over };
   const repo = { setDistributionState: async (p) => gauges.push(p), getUnfinishedCycles: async () => unfinished, getOrphanedSends: async () => orphans };
@@ -150,9 +194,43 @@ function harness({ claimable = 10n ** 18n, price = 30, unfinished = [], orphans 
     settleOrphans: async () => { order.push('settle'); settles.push(s.getState().isRunning); return []; },
     run: async () => { runs.push(1); return { id: 9, status: 'complete', quote_distributed: 0.7, finished_at: '2026-11-28T00:00:00.000Z' }; },
   };
-  const s = createRewardScheduler({ config, repo, cycle, chain: {}, getPriceUsd: async () => { if (price === null) throw new Error('down'); return price; }, readClaimable: async () => { order.push('gate'); return claimable; }, log: () => {}, warn: () => {} });
-  return { s, gauges, runs, cycle, resumes, settles, order };
+  const getHypeUsd = async () => { hypeReads.push(1); if (hype === null) throw new Error('down'); return hype; };
+  const s = createRewardScheduler({ config, repo, cycle, chain: {}, getPriceUsd: async () => { if (price === null) throw new Error('down'); return price; }, getHypeUsd, readClaimable: async () => { order.push('gate'); return claimable; }, log: () => {}, warn: () => {} });
+  return { s, gauges, runs, cycle, resumes, settles, order, hypeReads };
 }
+
+const HYPE_MODE = { triggerMode: 'hype', claimEveryHype: 1, triggerSchedule: '* * * * *' };
+
+test('hype mode: a tick fires at 1 HYPE and records HYPE\'s price and the threshold in the gauge', async () => {
+  const { s, gauges, runs } = harness({ price: 30, hype: 30, over: HYPE_MODE }); // 1 MONTRA x $30 = 1 HYPE at $30
+  const r = await s.pollOnce('poll', { mayFire: true });
+  assert.equal(r.ran, true);
+  assert.equal(runs.length, 1);
+  assert.equal(gauges[0].status, 'distributing');
+  assert.equal(gauges[0].hypeUsd, 30);
+  assert.equal(gauges[0].thresholdUsd, 30);
+  assert.equal(gauges[0].thresholdQuote, 1);
+  assert.equal(s.getState().lastHypeUsd, 30);
+  assert.equal(s.getState().claimEveryHype, 1);
+});
+
+test('hype mode holds below 1 HYPE, and while HYPE has no price', async () => {
+  const below = harness({ price: 30, hype: 60, over: HYPE_MODE }); // $30 of MONTRA, HYPE at $60
+  assert.match((await below.s.pollOnce('poll', { mayFire: true })).reason, /below the HYPE threshold/);
+  const blind = harness({ hype: null, over: HYPE_MODE });
+  assert.match((await blind.s.pollOnce('poll', { mayFire: true })).reason, /price unavailable/);
+  assert.equal(blind.gauges[0].hypeUsd, null);
+  assert.equal(below.runs.length + blind.runs.length, 0);
+});
+
+test('the other modes never read HYPE\'s price', async () => {
+  for (const triggerMode of ['accumulation', 'token', 'interval']) {
+    const { s, hypeReads, gauges } = harness({ over: { triggerMode } });
+    await s.pollOnce('poll', { mayFire: true });
+    assert.equal(hypeReads.length, 0, triggerMode);
+    assert.equal('hypeUsd' in gauges[0], false, triggerMode);
+  }
+});
 
 test('a trigger tick over the threshold runs a cycle and marks the gauge distributed', async () => {
   const { s, gauges, runs } = harness(); // 1 MONTRA x $30 >= $25

@@ -84,6 +84,19 @@ test('in token mode the fallback threshold is the token amount at the stored pri
   assert.strictEqual(thresholdFallback({}, cfg), 100);
 });
 
+test('in hype mode the fallback threshold is CLAIM_EVERY_HYPE at HYPE\'s stored price', () => {
+  const { thresholdFallback } = require('./feegauge');
+  const cfg = { triggerMode: 'hype', claimEveryHype: 1, claimEveryTokens: 1500, claimEveryUsd: 100 };
+  assert.strictEqual(thresholdFallback({ hypeUsd: 64 }, cfg), 64);
+  assert.strictEqual(thresholdFallback({}, cfg), 100);
+});
+
+test('the gauge passes HYPE\'s price through, or null', () => {
+  const { buildGauge } = require('./feegauge');
+  assert.strictEqual(buildGauge({ hypeUsd: 64 }, 100).hypeUsd, 64);
+  assert.strictEqual(buildGauge({}, 100).hypeUsd, null);
+});
+
 test('the gauge serves the gate in MONTRA and which gate it is', () => {
   const { buildGauge } = require('./feegauge');
   const g = buildGauge({ collectedUsd: 110, thresholdUsd: 221, thresholdQuote: 1, triggerMode: 'token', priceUsd: 221 }, 100);

@@ -50,11 +50,14 @@ if (!(payoutsSyncMs >= 5_000)) throw new Error(`PAYOUTS_SYNC_MS must be at least
 const slippagePct = num('SLIPPAGE_PCT', env.SLIPPAGE_PCT, 5);
 if (!(slippagePct >= 0 && slippagePct < 100)) throw new Error(`SLIPPAGE_PCT must be in [0, 100), got ${slippagePct}`);
 
-// The trigger: every CLAIM_EVERY_TOKENS (1,500) MONTRA by default, the cycle size the site states.
-// A mode that is set and cannot be read refuses, rather than gating on something else.
-const MODES = ['accumulation', 'token', 'interval'];
-const mode = str(env.TRIGGER_MODE, 'token').toLowerCase();
-if (!MODES.includes(mode)) throw new Error(`TRIGGER_MODE must be accumulation, token or interval, got "${env.TRIGGER_MODE}"`);
+// The trigger: a cycle fires once the claimable MONTRA is worth CLAIM_EVERY_HYPE (1) HYPE, the
+// cycle size the site states, checked every minute. A mode that is set and cannot be read
+// refuses, rather than gating on something else.
+const MODES = ['hype', 'token', 'accumulation', 'interval'];
+const mode = str(env.TRIGGER_MODE, 'hype').toLowerCase();
+if (!MODES.includes(mode)) throw new Error(`TRIGGER_MODE must be hype, token, accumulation or interval, got "${env.TRIGGER_MODE}"`);
+const claimEveryHype = num('CLAIM_EVERY_HYPE', env.CLAIM_EVERY_HYPE, 1);
+if (!(claimEveryHype > 0)) throw new Error(`CLAIM_EVERY_HYPE must be above 0, got ${env.CLAIM_EVERY_HYPE}`);
 const explorer = str(env.EXPLORER_TX_BASE, null);
 const rpcUrl = url(env.RPC_URL, 'https://rpc.montramarkets.xyz');
 
@@ -88,7 +91,9 @@ const config = {
   devPayoutAddress: address('DEV_PAYOUT_ADDRESS', env.DEV_PAYOUT_ADDRESS, null),
   triggerMode: mode,
   pollSchedule: str(env.POLL_SCHEDULE, '* * * * *'),
-  triggerSchedule: str(env.TRIGGER_SCHEDULE, '0 * * * *'),
+  // The same string as POLL_SCHEDULE: one task, and every minute's reading may fire a cycle.
+  triggerSchedule: str(env.TRIGGER_SCHEDULE, '* * * * *'),
+  claimEveryHype,
   claimEveryUsd: num('CLAIM_EVERY_USD', env.CLAIM_EVERY_USD, 25),
   claimEveryTokens: num('CLAIM_EVERY_TOKENS', env.CLAIM_EVERY_TOKENS, 1500),
   marketTtlMs: num('MARKET_TTL_MS', env.MARKET_TTL_MS, 30000),

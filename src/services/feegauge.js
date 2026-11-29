@@ -43,6 +43,8 @@ function buildGauge(state, thresholdFallback) {
     // panel later.
     collectedQuote: typeof s.collectedQuote === 'number' ? s.collectedQuote : null,
     priceUsd: typeof s.priceUsd === 'number' ? s.priceUsd : null,
+    // HYPE's USD at the same reading (hype mode only), so GET /fees can draw the meter in HYPE.
+    hypeUsd: typeof s.hypeUsd === 'number' ? s.hypeUsd : null,
     // The gate in the quote token's own unit (1 MONTRA in token mode), and which
     // gate it is, so a page can label the bar "1 MONTRA" rather than a dollar
     // figure that drifts with the price.
@@ -59,6 +61,10 @@ function thresholdFallback(state, cfg = config) {
   // resort so the bar has SOME denominator rather than dividing by nothing.
   if (cfg.triggerMode === 'token' && state && typeof state.priceUsd === 'number' && state.priceUsd > 0) {
     return cfg.claimEveryTokens * state.priceUsd;
+  }
+  // Hype mode's is CLAIM_EVERY_HYPE at HYPE's stored price.
+  if (cfg.triggerMode === 'hype' && state && typeof state.hypeUsd === 'number' && state.hypeUsd > 0) {
+    return cfg.claimEveryHype * state.hypeUsd;
   }
   return cfg.claimEveryUsd;
 }

@@ -4,7 +4,8 @@ const assert = require('node:assert/strict');
 
 const OWNED = ['TOKEN_ADDRESS', 'DRY_RUN', 'WALLET_PRIVATE_KEY', 'REWARD_PCT', 'BURN_PCT', 'GAS_PCT', 'SLIPPAGE_PCT',
   'TRIGGER_MODE', 'DEV_PAYOUT_ADDRESS', 'EXPLORER_TX_BASE', 'CORS_ORIGINS', 'RPC_URL', 'SEND_RPC_URL', 'MONTRA_ADDRESS',
-  'GAS_RESERVE_HYPE', 'CLAIM_EVERY_USD', 'BOT_PORT', 'PAYOUTS_FROM_BLOCK', 'PAYOUTS_SYNC_MS'];
+  'GAS_RESERVE_HYPE', 'CLAIM_EVERY_USD', 'BOT_PORT', 'PAYOUTS_FROM_BLOCK', 'PAYOUTS_SYNC_MS', 'CLAIM_EVERY_HYPE',
+  'CLAIM_EVERY_TOKENS', 'TRIGGER_SCHEDULE', 'POLL_SCHEDULE'];
 function load(env = {}) {
   for (const k of OWNED) delete process.env[k];
   Object.assign(process.env, env);
@@ -12,7 +13,7 @@ function load(env = {}) {
   return require('./config');
 }
 
-test('defaults are the approved design: 50/40/0 with a 10% dev cut, dry run, MONTRA, hourly trigger', () => {
+test('defaults are the approved design: 50/40/0 with a 10% dev cut, dry run, MONTRA, every 1 HYPE checked each minute', () => {
   const c = load();
   assert.equal(c.dryRun, true);
   assert.deepEqual([c.rewardPct, c.burnPct, c.gasPct, c.devPct], [50, 40, 0, 10]);
@@ -22,8 +23,8 @@ test('defaults are the approved design: 50/40/0 with a 10% dev cut, dry run, MON
   assert.equal(c.chainId, 99901);
   assert.equal(c.rpcUrl, 'https://rpc.montramarkets.xyz');
   assert.equal(c.sendRpcUrl, c.rpcUrl);
-  assert.equal(c.triggerMode, 'token');
-  assert.equal(c.triggerSchedule, '0 * * * *');
+  assert.equal(c.triggerMode, 'hype');
+  assert.equal(c.triggerSchedule, '* * * * *');
   assert.equal(c.pollSchedule, '* * * * *');
   assert.equal(c.tokenAddress, null);
   assert.equal(c.explorerTxBase, null);
@@ -52,14 +53,20 @@ test('slippage must be below 100', () => {
   assert.throws(() => load({ SLIPPAGE_PCT: '100' }), /SLIPPAGE_PCT/);
 });
 
-test('the trigger defaults to every 1,500 MONTRA; a mode that cannot be read refuses to start', () => {
+test('the trigger defaults to every 1 HYPE, checked every minute; a mode that cannot be read refuses to start', () => {
   const c = load();
-  assert.equal(c.triggerMode, 'token');
+  assert.equal(c.triggerMode, 'hype');
+  assert.equal(c.claimEveryHype, 1);
+  assert.equal(c.triggerSchedule, c.pollSchedule, 'one task: every poll may fire');
   assert.equal(c.claimEveryTokens, 1500);
+  assert.equal(load({ TRIGGER_MODE: 'Token' }).triggerMode, 'token');
   assert.equal(load({ TRIGGER_MODE: 'Accumulation' }).triggerMode, 'accumulation');
   assert.equal(load({ TRIGGER_MODE: ' interval ' }).triggerMode, 'interval');
-  // A typo must not swap the 1,500 MONTRA gate the site states for another one.
-  for (const bad of ['weekly', 'tokens']) assert.throws(() => load({ TRIGGER_MODE: bad }), /TRIGGER_MODE/, bad);
+  assert.equal(load({ CLAIM_EVERY_HYPE: '0.5' }).claimEveryHype, 0.5);
+  // A typo must not swap the 1 HYPE gate the site states for another one.
+  for (const bad of ['weekly', 'tokens', 'hyper']) assert.throws(() => load({ TRIGGER_MODE: bad }), /TRIGGER_MODE/, bad);
+  // 0 would fire on any dust every minute.
+  for (const bad of ['0', '-1', 'one']) assert.throws(() => load({ CLAIM_EVERY_HYPE: bad }), /CLAIM_EVERY_HYPE/, bad);
 });
 
 test('addresses are validated and checksummed', () => {

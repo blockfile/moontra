@@ -10,7 +10,7 @@ const { buildApp } = require('../../bot');
 
 const config = {
   dryRun: true, tokenSymbol: 'MOON', quoteSymbol: 'MONTRA', triggerMode: 'accumulation',
-  claimEveryTokens: 1, claimEveryUsd: 25, triggerSchedule: '0 * * * *', pollSchedule: '*/5 * * * *',
+  claimEveryHype: 1, claimEveryTokens: 1, claimEveryUsd: 25, triggerSchedule: '0 * * * *', pollSchedule: '*/5 * * * *',
   rewardPct: 70, burnPct: 20, gasPct: 10, devPct: 0, devPayoutAddress: null,
   gasReserveHype: 0.05, gasCeilingHype: 0.5, quoteDecimals: 18, tokenDecimals: 18,
 };
@@ -35,7 +35,7 @@ test('buildStatus with every input null gives nulls, not zeros', () => {
   assert.strictEqual(s.tokenSymbol, 'MOON');
   assert.strictEqual(s.rewardSymbol, 'MONTRA');
   assert.deepStrictEqual(s.split, { rewardPct: 70, burnPct: 20, gasPct: 10, devPct: 0, devPayoutAddress: null });
-  assert.deepStrictEqual(s.trigger, { mode: 'accumulation', claimEveryTokens: 1, claimEveryUsd: 25, schedule: '0 * * * *', pollSchedule: '*/5 * * * *' });
+  assert.deepStrictEqual(s.trigger, { mode: 'accumulation', claimEveryHype: 1, claimEveryTokens: 1, claimEveryUsd: 25, schedule: '0 * * * *', pollSchedule: '*/5 * * * *' });
 });
 
 test('buildStatus converts base units and maps failed legs', () => {

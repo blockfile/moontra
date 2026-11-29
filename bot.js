@@ -140,7 +140,8 @@ async function main() {
   const chain = createChainContext({ config, wallet, repo });
   const cycle = createCycle({ config, repo, chain, log, warn });
   const getPriceUsd = async () => (await getQuotePrice()).priceUsd;
-  const scheduler = createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, renewLock: () => repo.acquireBotLock(owner, LOCK_TTL_MS), log, warn });
+  const getHypeUsd = async () => (await getQuotePrice()).hypeUsd; // the same cached answer
+  const scheduler = createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, getHypeUsd, renewLock: () => repo.acquireBotLock(owner, LOCK_TTL_MS), log, warn });
   const renewer = startRenewal({ renew: () => scheduler.renew() });
 
   let server = null;

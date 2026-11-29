@@ -30,6 +30,7 @@ function buildStatus({
     montraPriceUsd: price,
     trigger: {
       mode: config.triggerMode,
+      claimEveryHype: config.claimEveryHype,
       claimEveryTokens: config.claimEveryTokens,
       claimEveryUsd: config.claimEveryUsd,
       schedule: config.triggerSchedule,
