@@ -23,6 +23,9 @@ claim               LaunchHook.claim -> MONTRA in the wallet (amount read from t
   buyback (40%)     MONTRA -> Moontra in its own pool, delivered to 0x...dEaD
   gas      (0%)     MONTRA -> KNTQ -> HYPE, kept for the bot's own gas (skipped while GAS_PCT is 0)
   dev  (remainder)  10%: forwarded to DEV_PAYOUT_ADDRESS, or left in the wallet
+
+push (every few minutes, between cycles)
+                    Moontra.pushRewards: what holders have earned from the stream, into their wallets
 ```
 
 The split is `REWARD_PCT=50`, `BURN_PCT=40`, `GAS_PCT=0`; the dev cut is whatever is left (10% at
@@ -109,11 +112,33 @@ under those (`SEND_PER_MIN`, `SEND_GAP_MS` and the rest).
 
 ## What holders see
 
-The holders' 50% arrives in the Moontra token as a one-hour stream of MONTRA. Montra's keepers push it to
-ordinary wallets (no code, or an EIP-7702 delegation) once a payout is worth about $0.40, for a
-0.25% fee. Contracts and small holders claim it themselves on Montra. The bot does not push
-rewards, and there is no airdrop, no holder index and no disperser: every holder earns pro rata,
-the team's wallets included.
+The holders' 50% arrives in the Moontra token as a one-hour stream of MONTRA: every holder earns
+by the second, pro rata, the team's wallets included. It reaches a wallet only when someone calls
+the token's `pushRewards` for it, or the holder claims on Montra. Montra's keepers push once a
+payout is worth about $0.40; the bot pushes sooner, so holders are paid, and the site's payout
+board shows it, within minutes.
+
+**The pusher** (`src/jobs/pusher.js`) runs once a minute, at :30, clear of the trigger tick at :00,
+under the cycle's run flag, so it never sends beside a cycle, a resume or a recovery:
+
+- It brings the holder index up to date: every address the token was sent to, from its Transfer
+  logs since `HOLDERS_FROM_BLOCK` (blank: the launch block from Montra's API), with a cursor like the
+  payout index's.
+- It reads every holder's `earned()` and pushes everyone owed at least `PUSH_MIN_USD` ($0.05) at
+  MONTRA's price, biggest first, `PUSH_BATCH` (40) a send, in one `pushRewards` call. Only wallets
+  with no code or an EIP-7702 delegation: the token pays those; a contract claims for itself.
+- At most every `PUSH_EVERY_MIN` (3) minutes and `PUSH_MAX_PER_DAY` (400) times in 24 h, counted
+  from the ledger, so a restart keeps the pace. `pushRewards` counts against Montra's 600 non-trade
+  sends a day, and the cycles need the rest.
+- It pushes nothing while paused, while a cycle is unfinished or another send is held (its nonce is
+  not ours to take), or without a price. An earlier push left on its way is settled first, exactly
+  as a resume would. A dry run says what it would push and sends nothing.
+
+The token pays the caller 0.25% of each push, so that much comes back to the wallet. Gas was 0.5
+gwei on 29 Nov 2026: a push to 40 holders (about 3.4M gas) cost about 0.0017 HYPE. If Montra ever
+refuses a push's gas limit (`gas-limit` in the log), lower `PUSH_BATCH`. `PUSH_ENABLED=false` turns
+it off and leaves pushing to Montra's keepers. There is still no airdrop and no disperser: the
+MONTRA moves from the token to each holder, by the token's own accounting.
 
 ## The public API
 
@@ -151,8 +176,8 @@ holders, and `totalCollected` is what has been claimed plus what waits to be. Be
 first reading it answers `503`.
 
 `/distributions` is where the streams land. The token emits `RewardsPushed(holder, by, amount,
-bounty)` when a keeper pays a holder (`amount` is what reached the wallet, net of the keeper's
-0.25%) and `RewardsClaimed(holder, amount)` when a holder claims. `bot.js` reads those logs from
+bounty)` when the bot or a keeper pays a holder (`amount` is what reached the wallet, net of the
+pusher's 0.25%) and `RewardsClaimed(holder, amount)` when a holder claims. `bot.js` reads those logs from
 the token every `PAYOUTS_SYNC_MS` (a minute), up to 12 blocks behind the head, 10,000 blocks a
 query, into the `payouts` collection: one row per log, written before the index's cursor moves,
 so a range read twice stores nothing new. Each item is `{ id, wallet, amount, timestamp, txHash,
@@ -322,6 +347,10 @@ must be a number (`SLIPPAGE_PCT=0.5%` refuses). The ones that matter:
 | `CLAIM_EVERY_USD` | 20 | the threshold in accumulation mode, in USD; must be above 0 |
 | `CLAIM_EVERY_HYPE` / `CLAIM_EVERY_TOKENS` | 1 / 1500 | the thresholds (hype / token) |
 | `PAYOUTS_FROM_BLOCK` / `PAYOUTS_SYNC_MS` | blank / 60000 | where the payout index begins (blank: the head) / how often it reads |
+| `PUSH_ENABLED` | true | push holders' earned MONTRA into their wallets (false: leave it to Montra's keepers) |
+| `PUSH_EVERY_MIN` / `PUSH_MAX_PER_DAY` | 3 / 400 | at most one push this often / this many in 24 h (1 to 540) |
+| `PUSH_MIN_USD` / `PUSH_BATCH` | 0.05 / 40 | a holder is pushed once owed this much / holders per push (1 to 100) |
+| `HOLDERS_FROM_BLOCK` | blank | where the holder index begins (blank: the launch block from Montra's API) |
 | `SLIPPAGE_PCT` | 5 | maximum slippage on both swaps |
 | `GAS_RESERVE_HYPE` | 0.01 | a cycle refuses below this much HYPE in the wallet |
 | `GAS_CEILING_HYPE` | 0 | skip the gas leg at or above this much HYPE; 0 means always swap |
@@ -373,14 +402,14 @@ the same public routes) but almost none of its chain code.
 | Left out | Why |
 | --- | --- |
 | Airdrop, disperser contracts and their deploy scripts | Montra's token streams to holders itself, and Montra's RPC refuses our own contracts. |
-| Holder index, holder minimums, reward caps, clusters, excludes | Only needed for an airdrop of our own. Every holder earns pro rata. |
+| Holder minimums, reward caps, clusters, excludes | Only needed for an airdrop of our own. Every holder earns pro rata; the holder index here only finds who to push. |
 | The escrow sweep, bonding-curve code, the swap helper contract, the old gas swap, the code-hash guard | Replaced by Montra's `claim`, `LaunchRouter.swapExactIn`, the Universal Router gas route and the registry checks. |
 | DexScreener | Montra's API provides the token card. |
 | Stats keys named after the old quote and chain | Served as `claimable`, `claimableUsd`, `claimTrigger` and `rewardSymbol`. |
 
 ## Not here
 
-Pushing rewards to holders, a holder index or per-holder earnings (what a wallet is owed; the
-payout feed lists only what has reached wallets), the website itself, a
+A per-holder earnings route (what a wallet is owed; the payout feed lists only what has reached
+wallets), the website itself, a
 FeeSplitter route, launching the token (Montra's site does that), and any indirect or edge-hiding
 transfer.

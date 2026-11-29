@@ -3,7 +3,7 @@ const config = require('../config');
 const { cached } = require('./cache');
 const { fetchJson } = require('./fetchJson');
 
-const EMPTY_CARD = Object.freeze({ priceUsd: null, marketCapUsd: null, holders: null, supply: null, feesEarned: null });
+const EMPTY_CARD = Object.freeze({ priceUsd: null, marketCapUsd: null, holders: null, supply: null, feesEarned: null, launchBlock: null });
 const finite = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 const digits = (v) => (v !== null && v !== undefined && /^\d+$/.test(String(v)) ? String(v) : null);
 const whole = (raw, decimals) => (raw === null ? null : Number(BigInt(raw)) / 10 ** decimals);
@@ -21,6 +21,8 @@ function parseCard(card, { tokenDecimals = 18, quoteDecimals = 18 } = {}) {
     holders: Number.isInteger(card.holders) ? card.holders : null,
     supply: whole(digits(card.supply), tokenDecimals),
     feesEarned: fees !== null && harvested !== null ? whole(String(BigInt(fees) + BigInt(harvested)), quoteDecimals) : null,
+    // Where the holder index begins when HOLDERS_FROM_BLOCK is blank.
+    launchBlock: Number.isSafeInteger(card.launchBlock) && card.launchBlock >= 0 ? card.launchBlock : null,
   };
 }
 

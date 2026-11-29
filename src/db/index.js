@@ -28,6 +28,10 @@ async function connect() {
     // Holders' payouts from the token's logs: one per log, paged newest first per token.
     db.collection('payouts').createIndex({ tx_hash: 1, log_index: 1 }, { unique: true }),
     db.collection('payouts').createIndex({ token: 1, block: -1, log_index: -1 }),
+    // Every address that has received the token: the pusher's candidates.
+    db.collection('holders').createIndex({ token: 1, address: 1 }, { unique: true }),
+    // The pusher's pacing and daily budget read its own sends by time.
+    db.collection('sends').createIndex({ cycle_id: 1, at: -1 }),
   ]);
 
   return db;

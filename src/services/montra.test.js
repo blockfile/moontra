@@ -21,9 +21,14 @@ test('the card gives price, market cap, holders, supply and fees earned', () => 
 });
 
 test('a missing or malformed field is null, never 0', () => {
-  assert.deepEqual(parseCard({}), { priceUsd: null, marketCapUsd: null, holders: null, supply: null, feesEarned: null });
-  assert.deepEqual(parseCard(null), { priceUsd: null, marketCapUsd: null, holders: null, supply: null, feesEarned: null });
+  assert.deepEqual(parseCard({}), { priceUsd: null, marketCapUsd: null, holders: null, supply: null, feesEarned: null, launchBlock: null });
+  assert.deepEqual(parseCard(null), { priceUsd: null, marketCapUsd: null, holders: null, supply: null, feesEarned: null, launchBlock: null });
   assert.equal(parseCard({ priceUsd: 'x', stats: { creatorFees: '1.5' } }).feesEarned, null);
+  for (const bad of ['12938644', -1, 1.5, null]) assert.equal(parseCard({ launchBlock: bad }).launchBlock, null, String(bad));
+});
+
+test('the launch block is kept: where the holder index begins', () => {
+  assert.equal(parseCard({ launchBlock: 12938644 }).launchBlock, 12938644);
 });
 
 test('MONTRA\'s price and HYPE\'s come from /api/config\'s quote list', () => {

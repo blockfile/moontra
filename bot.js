@@ -8,8 +8,9 @@ const { createChainContext } = require('./src/chain/context');
 const { trustProblems } = require('./src/chain/launch');
 const { createCycle } = require('./src/jobs/cycle');
 const { createRewardScheduler, holdReason, planTasks } = require('./src/jobs/scheduler');
-const { getQuotePrice } = require('./src/services/montra');
+const { getQuotePrice, getTokenCard } = require('./src/services/montra');
 const { syncPayouts, startPayoutSync } = require('./src/jobs/payouts');
+const { createPusher, startPushTimer } = require('./src/jobs/pusher');
 const { createOperatorRouter } = require('./src/routes/operator');
 
 const log = (m) => console.log(`[moontra-bot] ${m}`);
@@ -83,7 +84,7 @@ function startRenewal({ renew, everyMs = LOCK_RENEW_MS, setIntervalFn = setInter
 // HTTP server are closed; a run in progress (a cycle, a resume, a recovery) then gets up to waitMs
 // to finish, so its sends are settled rather than cut off; the lock is released last, then the
 // database is closed.
-function createShutdown({ getScheduler, getServer, getRenewer = () => null, getIndexer = () => null, db: database, repo: store, owner, log: say = log, warn: alarm = warn,
+function createShutdown({ getScheduler, getServer, getRenewer = () => null, getIndexer = () => null, getPushTimer = () => null, db: database, repo: store, owner, log: say = log, warn: alarm = warn,
   exit = (code) => process.exit(code), sleep = defaultSleep, now = Date.now,
   waitMs = SHUTDOWN_WAIT_MS, pollMs = 500, logEveryMs = 5000 }) {
   let done = null;
@@ -95,6 +96,9 @@ function createShutdown({ getScheduler, getServer, getRenewer = () => null, getI
       if (scheduler) scheduler.finalStop();
       const renewer = getRenewer();
       if (renewer) renewer.stop();
+      // A push runs under the scheduler's run flag, so a push in progress is waited for below.
+      const pushTimer = getPushTimer();
+      if (pushTimer) pushTimer.stop();
       // The payout index only reads; a sync in flight is waited for so its writes finish.
       const indexer = getIndexer();
       if (indexer) indexer.stop();
@@ -143,10 +147,12 @@ async function main() {
   const getHypeUsd = async () => (await getQuotePrice()).hypeUsd; // the same cached answer
   const scheduler = createRewardScheduler({ config, repo, cycle, chain, getPriceUsd, getHypeUsd, renewLock: () => repo.acquireBotLock(owner, LOCK_TTL_MS), log, warn });
   const renewer = startRenewal({ renew: () => scheduler.renew() });
+  const pusher = createPusher({ config, repo, chain, getPriceUsd, getLaunchBlock: async () => (await getTokenCard()).launchBlock, log, warn });
 
   let server = null;
   let indexer = null;
-  const shutdown = createShutdown({ getScheduler: () => scheduler, getServer: () => server, getRenewer: () => renewer, getIndexer: () => indexer, db, repo, owner });
+  let pushTimer = null;
+  const shutdown = createShutdown({ getScheduler: () => scheduler, getServer: () => server, getRenewer: () => renewer, getIndexer: () => indexer, getPushTimer: () => pushTimer, db, repo, owner });
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
 
@@ -169,7 +175,7 @@ async function main() {
     // The port is bound before the resume, which can wait minutes on a receipt: /status answers
     // meanwhile. The schedule starts too, so its ticks renew the lock; the resume holds the run
     // flag, so no tick, POST /run or recovery sends beside it.
-    server = await listen(buildApp({ config, scheduler, cycle, chain, repo, getPriceUsd }), config.botPort);
+    server = await listen(buildApp({ config, scheduler, cycle, chain, repo, getPriceUsd, pusher }), config.botPort);
     log(`operator API on 127.0.0.1:${config.botPort} · ${config.dryRun ? 'DRY RUN' : 'LIVE'} · wallet ${wallet.address}`);
     scheduler.start();
 
@@ -190,11 +196,25 @@ async function main() {
       // A held send blocks every new cycle until it settles; say so at start, not only per tick.
       const held = await holdReason(repo);
       if (held) warn(`no new cycle will start: ${held}`);
+
+      // Holders' MONTRA pushed into their wallets (src/jobs/pusher.js), under the run flag, so it
+      // never sends beside a cycle; nothing while paused.
+      if (config.pushEnabled) {
+        pushTimer = startPushTimer({
+          run: async () => {
+            if (scheduler.getState().paused) return;
+            await scheduler.exclusive(() => pusher.maybePush());
+          },
+          warn,
+        });
+        log(`pushing holders' rewards: every ${config.pushEveryMin} min at most, to holders owed $${config.pushMinUsd}+, ${config.pushBatch} a send, ${config.pushMaxPerDay} sends a day at most`);
+      }
     }
   } catch (err) {
     // A failed start: nothing may renew (or re-create) the lock once it is released.
     scheduler.finalStop();
     renewer.stop();
+    if (pushTimer) pushTimer.stop();
     if (indexer) indexer.stop();
     if (server) server.close();
     await repo.releaseBotLock(owner).catch(() => {});

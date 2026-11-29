@@ -142,6 +142,24 @@ test('shutdown stops the payout index with the renewal, and waits for a sync in 
   assert.equal(sleeps, 2);
 });
 
+test('shutdown stops the push timer with the renewal; a push in progress holds the run flag, so it is waited for', async () => {
+  const calls = []; let t = 0; let sleeps = 0;
+  const shutdown = bot.createShutdown({
+    getScheduler: () => ({ finalStop: () => calls.push('finalStop'), getState: () => ({ isRunning: sleeps < 2 }) }),
+    getRenewer: () => ({ stop: () => calls.push('renewer.stop') }),
+    getPushTimer: () => ({ stop: () => calls.push('pushTimer.stop') }),
+    getServer: () => ({ close: () => calls.push('server.close') }),
+    db: { close: async () => calls.push('db.close') },
+    repo: { releaseBotLock: async () => calls.push('release') },
+    owner: 'me', log: () => {}, warn: () => {},
+    exit: (code) => calls.push(`exit ${code}`),
+    sleep: async (ms) => { sleeps += 1; t += ms; }, now: () => t,
+  });
+  await shutdown('SIGTERM');
+  assert.deepEqual(calls, ['finalStop', 'renewer.stop', 'pushTimer.stop', 'server.close', 'release', 'db.close', 'exit 0']);
+  assert.equal(sleeps, 2);
+});
+
 test('minor 6: a second signal does not start a second shutdown', async () => {
   const h = shutdownHarness({ runningFor: 2 });
   const a = h.shutdown('SIGINT');

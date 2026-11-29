@@ -15,7 +15,7 @@ const toNum = (raw, decimals) => (raw === null || raw === undefined ? null : Num
 function buildStatus({
   config, scheduler = null, feeCheck = null, walletAddress = null, ephemeral = null,
   hype = null, montra = null, claimable = null, priceUsd = null, launch = null, problems = null,
-  unfinished = null, unsettled = null, failedLegs = null, lastCycle = null,
+  unfinished = null, unsettled = null, failedLegs = null, lastCycle = null, push = null,
 }) {
   const claimableQuote = toNum(claimable, config.quoteDecimals);
   const price = typeof priceUsd === 'number' && Number.isFinite(priceUsd) ? priceUsd : null;
@@ -67,12 +67,14 @@ function buildStatus({
       at: s.created_at,
     })),
     scheduler: scheduler && scheduler.getState ? scheduler.getState() : null,
+    // The pusher's settings, its last push and why the last minute did not push.
+    push,
   };
 }
 
 const attempt = (fn) => Promise.resolve().then(fn).catch(() => null);
 
-function createOperatorRouter({ config, scheduler, cycle, chain, repo, getPriceUsd }) {
+function createOperatorRouter({ config, scheduler, cycle, chain, repo, getPriceUsd, pusher = null }) {
   const router = express.Router();
   router.use(requireApiKey);
 
@@ -95,6 +97,7 @@ function createOperatorRouter({ config, scheduler, cycle, chain, repo, getPriceU
         config, scheduler, feeCheck: cycle.lastFeeCheck(),
         walletAddress: wallet.address, ephemeral: config.walletIsEphemeral,
         hype, montra, claimable, priceUsd, launch, problems, unfinished, unsettled, failedLegs, lastCycle,
+        push: pusher ? pusher.getState() : null,
       }));
     } catch (err) { next(err); }
   });

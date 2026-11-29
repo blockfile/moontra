@@ -166,7 +166,9 @@ function finishedGauge(cycle) {
 }
 
 /** Why a held send blocks new cycles: a recovery's send whose cycle is no longer running. */
-const orphanReason = (s) => `a recovery's send may have gone out (cycle ${s.cycle_id} ${s.leg}/${s.step}); run the same recovery again to settle it`;
+const orphanReason = (s) => (s.cycle_id === 'push'
+  ? `a push to holders may still be on its way (${s.hash}); it settles on the next tick`
+  : `a recovery's send may have gone out (cycle ${s.cycle_id} ${s.leg}/${s.step}); run the same recovery again to settle it`);
 
 /** Why no new cycle may start now, or null: an unfinished cycle, or an orphaned recovery send. */
 async function holdReason(repo) {

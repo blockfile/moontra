@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createRewardScheduler, planTasks, shouldFire, gaugeThreshold, finishedGauge } = require('./scheduler');
+const { createRewardScheduler, planTasks, shouldFire, gaugeThreshold, finishedGauge, orphanReason } = require('./scheduler');
 
 // shouldFire
 
@@ -570,4 +570,9 @@ test('R3: renew() is the tick renewal: null while the lock is ours, the lost-loc
   assert.match(await s.renew(), /lost its lock/);
   assert.equal(stops.length, 2);
   assert.match(s.getState().lockLost, /lost its lock/);
+});
+
+test('a push to holders left on its way holds new cycles with its own reason: it settles on the next tick', () => {
+  assert.equal(orphanReason({ cycle_id: 'push', leg: 'push', step: '1', hash: '0xab' }), 'a push to holders may still be on its way (0xab); it settles on the next tick');
+  assert.match(orphanReason({ cycle_id: 4, leg: 'buyback', step: 'swap#2' }), /run the same recovery again/);
 });

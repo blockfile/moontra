@@ -311,7 +311,9 @@ function createCycle({ config, repo, chain, log = (m) => console.log(`[moontra-b
       try {
         const r = await settleSend(chain, row);
         out.push({ cycleId: row.cycle_id, leg: row.leg, step: row.step, status: r.dropped ? 'dropped' : 'settled' });
-        log(`orphaned send ${name} ${r.dropped ? 'dropped' : 'settled'}; run the same recovery again to record its leg`);
+        // A push to holders is whole once it settles; nothing is left to record.
+        if (row.cycle_id === 'push') log(`push ${row.hash} ${r.dropped ? 'dropped (its nonce was taken); nothing moved' : 'settled'}`);
+        else log(`orphaned send ${name} ${r.dropped ? 'dropped' : 'settled'}; run the same recovery again to record its leg`);
       } catch (err) {
         const now = await repo.findSend({ cycleId: row.cycle_id, leg: row.leg, step: row.step });
         if (now && now.status !== 'signed' && now.status !== 'sent') {

@@ -73,7 +73,8 @@ const log = (address, iface, name, args) => {
 const revert = (name, args = []) => new RpcError({ code: 3, message: 'execution reverted', data: ALL_ERRORS.encodeErrorResult(name, args) });
 
 // opts: { now, wallet (address), recipient, claimable, moontraQuote, hype, buyOut, routeOut,
-//         contracts (extra fakes by address), effects(rec, state) (extra logs), onSend(rec, state) }
+//         contracts (extra fakes by address), effects(rec, state) (extra logs), onSend(rec, state),
+//         code ({ [address]: bytecode } for eth_getCode), extra (more RPC handlers) }
 function montraWorld(opts = {}) {
   const { now = () => 1_000_000, wallet } = opts;
   const s = {
@@ -211,6 +212,9 @@ function montraWorld(opts = {}) {
         const r = chain.receipts.get(h);
         return r ? { ...r, logs: logs.get(h) || [] } : null;
       },
+      // opts.code: { [address]: bytecode }; anything else is a plain wallet.
+      eth_getCode: ([a]) => (opts.code && opts.code[getAddress(a)]) || '0x',
+      ...(opts.extra || {}),
     },
   });
   return { ...chain, state: s, setBalance: (token, owner, v) => s.balances.set(k(token, owner), v), moontraPool, montraPool };
@@ -255,4 +259,4 @@ function testContext({ world, config = testConfig(), wallet = new Wallet(TEST_KE
   return createChainContext({ config, wallet, repo, read: world.rpc, sendRpc: world.rpc, sleep: clock.sleep, now: clock.now });
 }
 
-module.exports = { A, POOL, TEST_KEY, TRANSFER, montraWorld, testConfig, testContext, memorySends, poolOf };
+module.exports = { A, POOL, TEST_KEY, TRANSFER, montraWorld, testConfig, testContext, memorySends, poolOf, log };

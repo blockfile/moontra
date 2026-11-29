@@ -472,6 +472,52 @@ async function setPayoutCursor(token, { next, from }) {
   );
 }
 
+/**
+ * Every address that has ever received the token (from its Transfer logs), the pusher's
+ * candidates. Stored once per (token, address). Returns how many were new.
+ */
+async function addHolders(token, addresses) {
+  if (!addresses.length) return 0;
+  const t = String(token).toLowerCase();
+  const at = new Date().toISOString();
+  const out = await getDb().collection('holders').bulkWrite(addresses.map((a) => ({
+    updateOne: { filter: { token: t, address: String(a).toLowerCase() }, update: { $setOnInsert: { at } }, upsert: true },
+  })), { ordered: false });
+  return out.upsertedCount;
+}
+
+async function getHolders(token) {
+  const rows = await getDb().collection('holders').find({ token: String(token).toLowerCase() }, { projection: { _id: 0, address: 1 } }).toArray();
+  return rows.map((r) => r.address);
+}
+
+/** Where the holder index stands for a token: the next block to read, and the block it began at. */
+async function getHolderCursor(token) {
+  const doc = await getDb().collection('state').findOne({ _id: `holders:${String(token).toLowerCase()}` });
+  return doc ? { next: doc.next_block, from: doc.from_block } : null;
+}
+
+async function setHolderCursor(token, { next, from }) {
+  await getDb().collection('state').updateOne(
+    { _id: `holders:${String(token).toLowerCase()}` },
+    { $set: { next_block: next, from_block: from, at: new Date().toISOString() } },
+    { upsert: true }
+  );
+}
+
+// A live send that may have reached Montra: anything but refused (never taken) or dropped.
+const WENT_OUT = ['signed', 'sent', 'mined', 'reverted'];
+
+/** How many live sends of one ledger cycle (the pusher's 'push') were made since `since` (ISO). */
+async function countSendsSince({ cycleId, since }) {
+  return getDb().collection('sends').countDocuments({ cycle_id: cycleId, dry_run: 0, status: { $in: WENT_OUT }, at: { $gte: since } });
+}
+
+/** The newest live send of one ledger cycle, or null. */
+async function getLastSend({ cycleId }) {
+  return getDb().collection('sends').find({ cycle_id: cycleId, dry_run: 0, status: { $in: WENT_OUT } }, NO_ID).sort({ at: -1 }).limit(1).next();
+}
+
 /** Live cycles that paid holders: what the site counts as payout cycles. */
 async function countPaidCycles() {
   return getDb().collection('cycles').countDocuments({ status: 'complete', dry_run: 0, quote_distributed: { $gt: 0 } });
@@ -518,6 +564,12 @@ module.exports = {
   getPayoutPage,
   getPayoutCursor,
   setPayoutCursor,
+  addHolders,
+  getHolders,
+  getHolderCursor,
+  setHolderCursor,
+  countSendsSince,
+  getLastSend,
   countPaidCycles,
   getClaimedTotal,
 };
