@@ -125,8 +125,8 @@ under the cycle's run flag, so it never sends beside a cycle, a resume or a reco
   logs since `HOLDERS_FROM_BLOCK` (blank: the launch block from Montra's API), with a cursor like the
   payout index's.
 - It reads every holder's `earned()` and pushes everyone who holds at least `PUSH_MIN_HOLD`
-  (100,000) MOONTRA, the site's minimum, and is owed anything, biggest first, `PUSH_BATCH` (40) a
-  send, in one `pushRewards` call. `PUSH_MIN_USD` above 0 (blank: 0) pushes only those owed that
+  (100,000) MOONTRA, the site's minimum, and is owed anything, biggest first, `PUSH_BATCH` (300) a
+  send, in one `pushRewards` call; past 300, the rest are paid on the next push. `PUSH_MIN_USD` above 0 (blank: 0) pushes only those owed that
   much at MONTRA's price, which spends less gas on small payouts. Only wallets with no code or an
   EIP-7702 delegation: the token pays those; a contract claims for itself.
 - The minimum is the bot's, not the token's. Montra's token credits every holder pro rata and has
@@ -142,12 +142,17 @@ under the cycle's run flag, so it never sends beside a cycle, a resume or a reco
   as a resume would. A dry run says what it would push and sends nothing.
 
 The token pays the caller 0.25% of each push, so that much comes back to the wallet. Gas is the
-wallet's: on 29 Nov 2026 (0.5 gwei) a push cost about 77,000 gas a holder, about 0.00004 HYPE
-($0.0024). With 38 holders paid every 4 minutes that is about $1.40 an hour while a stream runs,
-at most about $33 a day if streams run all day; nothing is spent while nobody is owed anything.
-Keep the wallet's HYPE topped up (`/status`, `wallet.hypeBalance`), or raise `PUSH_EVERY_MIN` or
-set `PUSH_MIN_USD` to spend less. If Montra ever
-refuses a push's gas limit (`gas-limit` in the log), lower `PUSH_BATCH`. `PUSH_ENABLED=false` turns
+wallet's: on 29 Nov 2026 (0.5 gwei) a push cost about 36,400 gas a holder (50,000 to 67,000 on
+a holder's first push), about 0.000018 HYPE ($0.0011); 71 holders took 2.52M gas. With 71
+holders paid every 4 minutes that is about $1.10 an hour while a stream runs, at most about $27
+a day if streams run all day; nothing is spent while nobody is owed anything. Keep the wallet's
+HYPE topped up (`/status`, `wallet.hypeBalance`), or raise `PUSH_EVERY_MIN` or set `PUSH_MIN_USD`
+to spend less.
+
+`PUSH_BATCH` stops at 300. Elysium runs a transaction on at most 20,000,000 gas (a simulated push
+stopped at 646 wallets, 19.97M gas), and a send's gas limit is the estimate plus 30%: 300 holders,
+a third of them new, is about 18M; 500 would be about 24M. If Montra ever refuses a push's gas
+limit (`gas-limit` in the log), lower `PUSH_BATCH`. `PUSH_ENABLED=false` turns
 it off and leaves pushing to Montra's keepers. There is still no airdrop and no disperser: the
 MONTRA moves from the token to each holder, by the token's own accounting.
 
@@ -360,7 +365,7 @@ must be a number (`SLIPPAGE_PCT=0.5%` refuses). The ones that matter:
 | `PAYOUTS_FROM_BLOCK` / `PAYOUTS_SYNC_MS` | blank / 60000 | where the payout index begins (blank: the head) / how often it reads |
 | `PUSH_ENABLED` | true | push holders' earned MONTRA into their wallets (false: leave it to Montra's keepers) |
 | `PUSH_EVERY_MIN` / `PUSH_MAX_PER_DAY` | 4 / 400 | at most one push this often / this many in 24 h (1 to 540) |
-| `PUSH_MIN_USD` / `PUSH_BATCH` | 0 / 40 | 0: every holder owed anything is pushed; above 0, only those owed this many USD / holders per push (1 to 100) |
+| `PUSH_MIN_USD` / `PUSH_BATCH` | 0 / 300 | 0: every holder owed anything is pushed; above 0, only those owed this many USD / holders per push (1 to 300: Elysium's 20M gas a transaction) |
 | `PUSH_MIN_HOLD` | 100000 | only wallets holding this many MOONTRA are pushed (the site's MIN_HOLD); 0 pushes any holder |
 | `HOLDERS_FROM_BLOCK` | blank | where the holder index begins (blank: the launch block from Montra's API) |
 | `SLIPPAGE_PCT` | 5 | maximum slippage on both swaps |

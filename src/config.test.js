@@ -73,9 +73,9 @@ test('the trigger defaults to every $20 of MONTRA, checked every minute; a mode 
   for (const bad of ['0', '-1', 'one']) assert.throws(() => load({ CLAIM_EVERY_HYPE: bad }), /CLAIM_EVERY_HYPE/, bad);
 });
 
-test('pushing holders\' rewards is on by default: every 4 min at most (360 a day, inside the 400), to every holder owed anything, 40 a send', () => {
+test('pushing holders\' rewards is on by default: every 4 min at most (360 a day, inside the 400), to every holder owed anything, 300 a send', () => {
   const c = load();
-  assert.deepEqual([c.pushEnabled, c.pushEveryMin, c.pushMinUsd, c.pushBatch, c.pushMaxPerDay, c.holdersFromBlock], [true, 4, 0, 40, 400, null]);
+  assert.deepEqual([c.pushEnabled, c.pushEveryMin, c.pushMinUsd, c.pushBatch, c.pushMaxPerDay, c.holdersFromBlock], [true, 4, 0, 300, 400, null]);
   assert.ok((24 * 60) / c.pushEveryMin <= c.pushMaxPerDay, 'a push every interval all day stays inside the daily budget');
   const set = load({ PUSH_ENABLED: 'false', PUSH_EVERY_MIN: '5', PUSH_MIN_USD: '0.1', PUSH_BATCH: '60', PUSH_MAX_PER_DAY: '200', HOLDERS_FROM_BLOCK: '12938644' });
   assert.deepEqual([set.pushEnabled, set.pushEveryMin, set.pushMinUsd, set.pushBatch, set.pushMaxPerDay, set.holdersFromBlock], [false, 5, 0.1, 60, 200, 12938644]);
@@ -84,7 +84,9 @@ test('pushing holders\' rewards is on by default: every 4 min at most (360 a day
   assert.equal(load({ PUSH_MIN_USD: '0' }).pushMinUsd, 0);
   // Montra allows 600 non-trade sends a day; the cycles need some of them.
   for (const bad of ['0', '541', '1.5']) assert.throws(() => load({ PUSH_MAX_PER_DAY: bad }), /PUSH_MAX_PER_DAY/, bad);
-  for (const bad of ['0', '101', 'x']) assert.throws(() => load({ PUSH_BATCH: bad }), /PUSH_BATCH/, bad);
+  // Elysium runs a transaction on at most 20M gas: 300 holders fit with the 30% headroom, 500 do not.
+  for (const bad of ['0', '301', '500', 'x']) assert.throws(() => load({ PUSH_BATCH: bad }), /PUSH_BATCH/, bad);
+  assert.equal(load({ PUSH_BATCH: '300' }).pushBatch, 300);
   for (const bad of ['-1', '1.5', 'x']) assert.throws(() => load({ HOLDERS_FROM_BLOCK: bad }), /HOLDERS_FROM_BLOCK/, bad);
   assert.throws(() => load({ PUSH_ENABLED: 'maybe' }), /PUSH_ENABLED/);
   // Only holders of 100,000 tokens are pushed, the site's MIN_HOLD; 0 pushes any holder.

@@ -64,8 +64,12 @@ if (!(Number.isInteger(pushMaxPerDay) && pushMaxPerDay >= 1 && pushMaxPerDay <= 
 // holder. The token itself still credits every holder pro rata: a smaller holder claims on Montra.
 const pushMinHold = num('PUSH_MIN_HOLD', env.PUSH_MIN_HOLD, 100_000);
 if (!(pushMinHold >= 0)) throw new Error(`PUSH_MIN_HOLD must be 0 or more, got ${env.PUSH_MIN_HOLD}`);
-const pushBatch = num('PUSH_BATCH', env.PUSH_BATCH, 40);
-if (!(Number.isInteger(pushBatch) && pushBatch >= 1 && pushBatch <= 100)) throw new Error(`PUSH_BATCH must be a whole number from 1 to 100, got ${env.PUSH_BATCH}`);
+// At most 300 a send: Elysium runs a transaction on at most 20,000,000 gas (a simulated push stops
+// at 646 wallets, 19.97M gas, on 29 Nov 2026), a holder costs about 36,400 gas (up to about 67,000
+// on their first push), and the send's limit is the estimate plus 30%. 300 holders, a third of them
+// new, is about 18M gas with that 30%; 500 would be about 24M and refused.
+const pushBatch = num('PUSH_BATCH', env.PUSH_BATCH, 300);
+if (!(Number.isInteger(pushBatch) && pushBatch >= 1 && pushBatch <= 300)) throw new Error(`PUSH_BATCH must be a whole number from 1 to 300 (a bigger push would pass Elysium's 20M gas a transaction), got ${env.PUSH_BATCH}`);
 // Where the holder index begins; blank begins it at the token's launch block from Montra's API.
 const holdersFromBlock = num('HOLDERS_FROM_BLOCK', env.HOLDERS_FROM_BLOCK, null);
 if (holdersFromBlock !== null && !(Number.isInteger(holdersFromBlock) && holdersFromBlock >= 0)) {
