@@ -9,6 +9,7 @@ const { trustProblems } = require('./src/chain/launch');
 const { createCycle } = require('./src/jobs/cycle');
 const { createRewardScheduler, holdReason, planTasks } = require('./src/jobs/scheduler');
 const { getQuotePrice } = require('./src/services/montra');
+const { syncPayouts, startPayoutSync } = require('./src/jobs/payouts');
 const { createOperatorRouter } = require('./src/routes/operator');
 
 const log = (m) => console.log(`[moontra-bot] ${m}`);
@@ -82,7 +83,7 @@ function startRenewal({ renew, everyMs = LOCK_RENEW_MS, setIntervalFn = setInter
 // HTTP server are closed; a run in progress (a cycle, a resume, a recovery) then gets up to waitMs
 // to finish, so its sends are settled rather than cut off; the lock is released last, then the
 // database is closed.
-function createShutdown({ getScheduler, getServer, getRenewer = () => null, db: database, repo: store, owner, log: say = log, warn: alarm = warn,
+function createShutdown({ getScheduler, getServer, getRenewer = () => null, getIndexer = () => null, db: database, repo: store, owner, log: say = log, warn: alarm = warn,
   exit = (code) => process.exit(code), sleep = defaultSleep, now = Date.now,
   waitMs = SHUTDOWN_WAIT_MS, pollMs = 500, logEveryMs = 5000 }) {
   let done = null;
@@ -94,9 +95,12 @@ function createShutdown({ getScheduler, getServer, getRenewer = () => null, db: 
       if (scheduler) scheduler.finalStop();
       const renewer = getRenewer();
       if (renewer) renewer.stop();
+      // The payout index only reads; a sync in flight is waited for so its writes finish.
+      const indexer = getIndexer();
+      if (indexer) indexer.stop();
       const server = getServer();
       if (server) server.close();
-      const running = () => Boolean(scheduler && scheduler.getState().isRunning);
+      const running = () => Boolean(scheduler && scheduler.getState().isRunning) || Boolean(indexer && indexer.busy());
       const deadline = now() + waitMs;
       let nextLog = now();
       while (running() && now() < deadline) {
@@ -140,7 +144,8 @@ async function main() {
   const renewer = startRenewal({ renew: () => scheduler.renew() });
 
   let server = null;
-  const shutdown = createShutdown({ getScheduler: () => scheduler, getServer: () => server, getRenewer: () => renewer, db, repo, owner });
+  let indexer = null;
+  const shutdown = createShutdown({ getScheduler: () => scheduler, getServer: () => server, getRenewer: () => renewer, getIndexer: () => indexer, db, repo, owner });
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
 
@@ -168,6 +173,13 @@ async function main() {
     scheduler.start();
 
     if (config.tokenAddress) {
+      // Holders' payouts, from the token's own logs, for the public GET /distributions. Read-only,
+      // on its own timer: it never waits on a cycle, and a cycle never waits on it.
+      indexer = startPayoutSync({
+        sync: () => syncPayouts({ read: chain.read, repo, token: config.tokenAddress, decimals: config.quoteDecimals, fromBlock: config.payoutsFromBlock, log }),
+        everyMs: config.payoutsSyncMs, log, warn,
+      });
+
       const resumed = await scheduler.exclusive(async () => {
         const out = await cycle.resumeUnfinished();
         await cycle.settleOrphans(); // a recovery's send left on its way, settled as a resume would
@@ -182,6 +194,7 @@ async function main() {
     // A failed start: nothing may renew (or re-create) the lock once it is released.
     scheduler.finalStop();
     renewer.stop();
+    if (indexer) indexer.stop();
     if (server) server.close();
     await repo.releaseBotLock(owner).catch(() => {});
     throw err;

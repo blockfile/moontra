@@ -25,6 +25,9 @@ async function connect() {
     // One row per send leg and step: the ledger of every transaction.
     db.collection('sends').createIndex({ cycle_id: 1, leg: 1, step: 1 }, { unique: true }),
     db.collection('sends').createIndex({ status: 1 }),
+    // Holders' payouts from the token's logs: one per log, paged newest first per token.
+    db.collection('payouts').createIndex({ tx_hash: 1, log_index: 1 }, { unique: true }),
+    db.collection('payouts').createIndex({ token: 1, block: -1, log_index: -1 }),
   ]);
 
   return db;

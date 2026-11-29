@@ -25,7 +25,10 @@ function buildStats({ card = {}, rewards = {}, burns = {}, quote = {}, gauge = {
     priceUsd, price: priceUsd, liquidityUsd: null,
     holders, totalHolders: holders,
     totalRewarded, rewardDistributed: totalRewarded,
-    totalRewardedUsd: rewardUsd, total_distributed_usd: rewardUsd, rewarded: rewardUsd, rewardUsd, totalDistributed: rewardUsd,
+    // totalDistributed is the MONTRA amount (the site prints it as "Total $MONTRA distributed");
+    // its dollar value is totalDistributedUsd.
+    totalDistributed: totalRewarded, totalDistributedUsd: rewardUsd,
+    totalRewardedUsd: rewardUsd, total_distributed_usd: rewardUsd, rewarded: rewardUsd, rewardUsd,
     totalBurned, burnQuoteSpent: n(burns.burnQuoteSpent), burns: n(burns.burns),
     totalBurnedUsd: times(totalBurned, priceUsd),
     burnedPctOfSupply: totalBurned !== null && supply ? (totalBurned / supply) * 100 : null,

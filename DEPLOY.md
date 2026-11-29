@@ -138,8 +138,9 @@ GAS_PCT=0            # no gas leg: fund this wallet's HYPE by hand
 # The dev cut is the remainder, 10%. Blank keeps it in this hot wallet; a cold address is safer.
 DEV_PAYOUT_ADDRESS=
 
-TRIGGER_MODE=accumulation
-CLAIM_EVERY_USD=25
+# A cycle fires once 1,500 MONTRA is claimable: the cycle size the site states (CYCLE_THRESHOLD).
+TRIGGER_MODE=token
+CLAIM_EVERY_TOKENS=1500
 # How often the chain is read and the site's fee gauge written. Never pays.
 POLL_SCHEDULE=* * * * *
 # When a distribution may actually happen. Hourly matches Montra's one-hour reward stream.

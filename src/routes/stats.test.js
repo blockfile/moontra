@@ -35,6 +35,14 @@ test('values are priced in the right asset', () => {
   assert.equal(s.liquidityUsd, null);
 });
 
+test('totalDistributed is the MONTRA amount the site shows; its dollar value is totalDistributedUsd', () => {
+  const s = buildStats({ ...base, rewards: { totalRewarded: 35_000 }, quote: { priceUsd: 0.0165 } });
+  assert.equal(s.totalDistributed, 35_000);
+  assert.ok(Math.abs(s.totalDistributedUsd - 577.5) < 1e-9);
+  assert.ok(Math.abs(s.total_distributed_usd - 577.5) < 1e-9);
+  assert.equal(buildStats(base).totalDistributed, null);
+});
+
 test('the supply fallback is used only when the card has no supply', () => {
   const s = buildStats({ ...base, burns: { totalBurned: 5 }, supplyFallback: 100 });
   assert.equal(s.burnedPctOfSupply, 5);

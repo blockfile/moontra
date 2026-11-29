@@ -3,8 +3,9 @@
 // Decides when a cycle runs: the gauge is polled every POLL_SCHEDULE, and a cycle
 // may only start on TRIGGER_SCHEDULE.
 //
-// The gate is USD-denominated by default: CLAIM_EVERY_USD is the number an
-// operator actually thinks in ("claim once there's $25 there").
+// The gate is in MONTRA by default (TRIGGER_MODE=token): a cycle fires once
+// CLAIM_EVERY_TOKENS (1,500) MONTRA is claimable, the cycle size the site states.
+// TRIGGER_MODE=accumulation gates in USD instead (CLAIM_EVERY_USD).
 
 const cron = require('node-cron');
 const { formatUnits } = require('ethers');
@@ -22,8 +23,8 @@ const { claimableRaw } = require('../chain/launch');
  * TOKEN mode gates on the asset itself instead, and therefore needs no price at
  * all. That is its advantage, not a simplification: the hold above costs a whole
  * trigger interval every time the price source is unavailable, and 1 token is 1 token
- * whether or not anything can say what it is worth. Not the default here — this
- * launch gates in USD; a deployment can opt in with TRIGGER_MODE=token.
+ * whether or not anything can say what it is worth. It is the default here: the
+ * site says a cycle fires every 1,500 MONTRA, and this gate is exactly that.
  *
  * @param {{claimableQuote:number, priceUsd:number|null, triggerMode:string,
  *           claimEveryUsd:number, claimEveryTokens:number, symbol:string}} args

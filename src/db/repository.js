@@ -420,6 +420,72 @@ async function getBotLock() {
   return getDb().collection('state').findOne({ _id: 'bot-lock' }, { projection: { _id: 0 } });
 }
 
+/**
+ * Holders' payouts, indexed by the bot from the token's RewardsPushed / RewardsClaimed logs
+ * (src/chain/payouts.js). One row per log, keyed by (tx_hash, log_index), so a range read twice
+ * stores nothing new. Returns how many rows were new.
+ */
+async function upsertPayouts(token, rows) {
+  if (!rows.length) return 0;
+  const t = String(token).toLowerCase();
+  const out = await getDb().collection('payouts').bulkWrite(rows.map((r) => ({
+    updateOne: {
+      filter: { tx_hash: r.txHash.toLowerCase(), log_index: r.logIndex },
+      update: { $setOnInsert: {
+        token: t, kind: r.kind, wallet: r.wallet.toLowerCase(), by: r.by, amount_raw: r.amountRaw, amount: r.amount,
+        bounty_raw: r.bountyRaw, block: r.block, at: r.at, indexed_at: new Date().toISOString(),
+      } },
+      upsert: true,
+    },
+  })), { ordered: false });
+  return out.upsertedCount;
+}
+
+const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * One page of a token's payouts, newest first, and how many match. `wallet` is matched as a
+ * case-insensitive part of the address; `page` is 1-based.
+ */
+async function getPayoutPage({ token, page, limit, wallet = '' }) {
+  const filter = { token: String(token).toLowerCase() };
+  if (wallet) filter.wallet = { $regex: escapeRegex(String(wallet).toLowerCase()) };
+  const coll = getDb().collection('payouts');
+  const [total, rows] = await Promise.all([
+    coll.countDocuments(filter),
+    coll.find(filter, NO_ID).sort({ block: -1, log_index: -1 }).skip((page - 1) * limit).limit(limit).toArray(),
+  ]);
+  return { rows, total };
+}
+
+/** Where the payout index stands for a token: the next block to read, and the block it began at. */
+async function getPayoutCursor(token) {
+  const doc = await getDb().collection('state').findOne({ _id: `payouts:${String(token).toLowerCase()}` });
+  return doc ? { next: doc.next_block, from: doc.from_block } : null;
+}
+
+async function setPayoutCursor(token, { next, from }) {
+  await getDb().collection('state').updateOne(
+    { _id: `payouts:${String(token).toLowerCase()}` },
+    { $set: { next_block: next, from_block: from, at: new Date().toISOString() } },
+    { upsert: true }
+  );
+}
+
+/** Live cycles that paid holders: what the site counts as payout cycles. */
+async function countPaidCycles() {
+  return getDb().collection('cycles').countDocuments({ status: 'complete', dry_run: 0, quote_distributed: { $gt: 0 } });
+}
+
+/** Every quote token claimed by a live claim (a real hash on its step), in whole units. */
+async function getClaimedTotal() {
+  const [row] = await getDb().collection('steps').aggregate([
+    { $match: { name: 'claim', status: 'ok', signature: { $regex: REAL_TX_HASH } } },
+    { $group: { _id: null, quote: { $sum: { $ifNull: ['$detail.quoteClaimed', 0] } } } },
+  ]).toArray();
+  return row ? row.quote : 0;
+}
+
 module.exports = {
   REAL_TX_HASH,
   createCycle,
@@ -448,4 +514,10 @@ module.exports = {
   acquireBotLock,
   releaseBotLock,
   getBotLock,
+  upsertPayouts,
+  getPayoutPage,
+  getPayoutCursor,
+  setPayoutCursor,
+  countPaidCycles,
+  getClaimedTotal,
 };

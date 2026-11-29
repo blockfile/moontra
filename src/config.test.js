@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 
 const OWNED = ['TOKEN_ADDRESS', 'DRY_RUN', 'WALLET_PRIVATE_KEY', 'REWARD_PCT', 'BURN_PCT', 'GAS_PCT', 'SLIPPAGE_PCT',
   'TRIGGER_MODE', 'DEV_PAYOUT_ADDRESS', 'EXPLORER_TX_BASE', 'CORS_ORIGINS', 'RPC_URL', 'SEND_RPC_URL', 'MONTRA_ADDRESS',
-  'GAS_RESERVE_HYPE', 'CLAIM_EVERY_USD', 'BOT_PORT'];
+  'GAS_RESERVE_HYPE', 'CLAIM_EVERY_USD', 'BOT_PORT', 'PAYOUTS_FROM_BLOCK', 'PAYOUTS_SYNC_MS'];
 function load(env = {}) {
   for (const k of OWNED) delete process.env[k];
   Object.assign(process.env, env);
@@ -22,7 +22,7 @@ test('defaults are the approved design: 50/40/0 with a 10% dev cut, dry run, MON
   assert.equal(c.chainId, 99901);
   assert.equal(c.rpcUrl, 'https://rpc.montramarkets.xyz');
   assert.equal(c.sendRpcUrl, c.rpcUrl);
-  assert.equal(c.triggerMode, 'accumulation');
+  assert.equal(c.triggerMode, 'token');
   assert.equal(c.triggerSchedule, '0 * * * *');
   assert.equal(c.pollSchedule, '* * * * *');
   assert.equal(c.tokenAddress, null);
@@ -38,13 +38,28 @@ test('the split refuses a leg outside 0..100 and a sum over 100', () => {
   assert.deepEqual((({ gasPct, devPct }) => [gasPct, devPct])(load({ REWARD_PCT: '50', BURN_PCT: '40', GAS_PCT: '0' })), [0, 10]);
 });
 
+test('the payout index starts where PAYOUTS_FROM_BLOCK says, or at the head, and syncs every minute', () => {
+  const c = load();
+  assert.equal(c.payoutsFromBlock, null);
+  assert.equal(c.payoutsSyncMs, 60_000);
+  assert.equal(load({ PAYOUTS_FROM_BLOCK: '1234567' }).payoutsFromBlock, 1234567);
+  assert.equal(load({ PAYOUTS_FROM_BLOCK: '0' }).payoutsFromBlock, 0);
+  for (const bad of ['-1', '12.5', 'latest']) assert.throws(() => load({ PAYOUTS_FROM_BLOCK: bad }), /PAYOUTS_FROM_BLOCK/, bad);
+  assert.throws(() => load({ PAYOUTS_SYNC_MS: '500' }), /PAYOUTS_SYNC_MS/);
+});
+
 test('slippage must be below 100', () => {
   assert.throws(() => load({ SLIPPAGE_PCT: '100' }), /SLIPPAGE_PCT/);
 });
 
-test('an unknown trigger mode falls back to accumulation', () => {
-  assert.equal(load({ TRIGGER_MODE: 'Token' }).triggerMode, 'token');
-  assert.equal(load({ TRIGGER_MODE: 'weekly' }).triggerMode, 'accumulation');
+test('the trigger defaults to every 1,500 MONTRA; a mode that cannot be read refuses to start', () => {
+  const c = load();
+  assert.equal(c.triggerMode, 'token');
+  assert.equal(c.claimEveryTokens, 1500);
+  assert.equal(load({ TRIGGER_MODE: 'Accumulation' }).triggerMode, 'accumulation');
+  assert.equal(load({ TRIGGER_MODE: ' interval ' }).triggerMode, 'interval');
+  // A typo must not swap the 1,500 MONTRA gate the site states for another one.
+  for (const bad of ['weekly', 'tokens']) assert.throws(() => load({ TRIGGER_MODE: bad }), /TRIGGER_MODE/, bad);
 });
 
 test('addresses are validated and checksummed', () => {

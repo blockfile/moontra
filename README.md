@@ -76,11 +76,12 @@ What to do about it:
 
 | Mode | Fires when |
 | --- | --- |
-| `accumulation` (default) | the claimable MONTRA is worth at least `CLAIM_EVERY_USD`; it holds if MONTRA's price is unavailable |
-| `token` | at least `CLAIM_EVERY_TOKENS` MONTRA is claimable; needs no price |
+| `token` (default) | at least `CLAIM_EVERY_TOKENS` (1,500) MONTRA is claimable; needs no price. This is the cycle size the site states (its `CYCLE_THRESHOLD`) |
+| `accumulation` | the claimable MONTRA is worth at least `CLAIM_EVERY_USD`; it holds if MONTRA's price is unavailable |
 | `interval` | anything above zero has accrued |
 
-Anything else in `TRIGGER_MODE` means `accumulation`.
+Anything else in `TRIGGER_MODE` refuses to start. Changing `CLAIM_EVERY_TOKENS` means changing the
+site's `CYCLE_THRESHOLD` to match, or its copy no longer says when a cycle fires.
 
 **Hourly matches the stream.** Montra streams a distribution over 3,600 seconds. If new money
 arrives while an earlier distribution is still streaming and is under 1% of what remains, Montra
@@ -115,15 +116,40 @@ Only rows with a real transaction hash are served, so dry-run rows never appear.
 | `GET /rewards/meter` | `{ accumulatedUsd, thresholdUsd, secondsUntilCheck, state }` |
 | `GET /distribution` | `{ collectedUsd, thresholdUsd, status, lastDistributionId, lastDistributionAt, asOf }` |
 | `GET /burns` | the burn ledger |
+| `GET /fees` | the site's fee meter, in MONTRA: `{ collected, threshold, cycles, totalCollected, lastCycleAt, … }` |
+| `GET /distributions?page&limit&wallet` | every payout that reached a holder's wallet: `{ items, total, page, limit }` |
 | `GET /health` | `{ ok, uptimeSec }` |
 
 `/stats` carries `marketCap`, `holders`, `priceUsd`, `liquidityUsd` (always `null`: Montra's API
-gives no USD liquidity), `totalRewarded`, `totalRewardedUsd`, `totalBurned`, `totalBurnedUsd`,
+gives no USD liquidity), `totalDistributed` (MONTRA paid to holders) and `totalDistributedUsd`,
+`totalRewarded`, `totalRewardedUsd`, `totalBurned`, `totalBurnedUsd`,
 `burnedPctOfSupply`, `feesEarned`, `claimable`, `claimableUsd`, `claimTrigger`, `claimProgressPct`,
 `claimableAsOf`, `symbol`, `rewardSymbol` (what holders are paid in) and `tokenAddress`.
 
 `/rewards` rows are distributions, not per-holder transfers, because Montra streams to holders.
 Transaction links use `EXPLORER_TX_BASE`; blank means `txUrl: null`.
+
+`/fees` is the gauge the bot writes on every poll: `collected` is what a claim would pay now and
+`threshold` what fires a cycle, both in MONTRA (`CLAIM_EVERY_TOKENS` in token mode,
+`CLAIM_EVERY_USD` at MONTRA's price in accumulation mode). `cycles` counts live cycles that paid
+holders, and `totalCollected` is what has been claimed plus what waits to be. Before the bot's
+first reading it answers `503`.
+
+`/distributions` is where the streams land. The token emits `RewardsPushed(holder, by, amount,
+bounty)` when a keeper pays a holder (`amount` is what reached the wallet, net of the keeper's
+0.25%) and `RewardsClaimed(holder, amount)` when a holder claims. `bot.js` reads those logs from
+the token every `PAYOUTS_SYNC_MS` (a minute), up to 12 blocks behind the head, 10,000 blocks a
+query, into the `payouts` collection: one row per log, written before the index's cursor moves,
+so a range read twice stores nothing new. Each item is `{ id, wallet, amount, timestamp, txHash,
+type, block, txUrl }`: `amount` is a decimal string at full precision, `type` is `push` or
+`claim`, and `id` (`txHash:logIndex`) is unique where `txHash` is not, since one keeper batch pays
+many holders in one transaction. `page` is 1-based (`limit` 8 by default, up to 50) and `wallet`
+matches any part of an address, case-insensitively.
+
+The index begins at the head the first time the bot runs with `TOKEN_ADDRESS` set, which is
+enough when the bot runs from before the first payout (the going-live order below). Set
+`PAYOUTS_FROM_BLOCK` to backfill from an earlier block: a block before where the index began
+reads again from there.
 
 ## The operator API and scripts
 
@@ -276,9 +302,10 @@ must be a number (`SLIPPAGE_PCT=0.5%` refuses). The ones that matter:
 | `DRY_RUN` | `true` | simulate every send; nothing is broadcast |
 | `REWARD_PCT` / `BURN_PCT` / `GAS_PCT` | 50 / 40 / 0 | the split; the remainder (10%) is the dev cut |
 | `DEV_PAYOUT_ADDRESS` | blank | where the dev cut goes; blank keeps it in the wallet |
-| `TRIGGER_MODE` | `accumulation` | `accumulation`, `token` or `interval` |
+| `TRIGGER_MODE` | `token` | `token`, `accumulation` or `interval` |
 | `TRIGGER_SCHEDULE` / `POLL_SCHEDULE` | `0 * * * *` / `* * * * *` | when a cycle may start / how often the chain is read |
-| `CLAIM_EVERY_USD` / `CLAIM_EVERY_TOKENS` | 25 / 1000 | the thresholds |
+| `CLAIM_EVERY_USD` / `CLAIM_EVERY_TOKENS` | 25 / 1500 | the thresholds (accumulation / token) |
+| `PAYOUTS_FROM_BLOCK` / `PAYOUTS_SYNC_MS` | blank / 60000 | where the payout index begins (blank: the head) / how often it reads |
 | `SLIPPAGE_PCT` | 5 | maximum slippage on both swaps |
 | `GAS_RESERVE_HYPE` | 0.01 | a cycle refuses below this much HYPE in the wallet |
 | `GAS_CEILING_HYPE` | 0 | skip the gas leg at or above this much HYPE; 0 means always swap |
@@ -337,6 +364,7 @@ the same public routes) but almost none of its chain code.
 
 ## Not here
 
-Pushing rewards to holders, a holder index or per-holder earnings route, the website itself, a
+Pushing rewards to holders, a holder index or per-holder earnings (what a wallet is owed; the
+payout feed lists only what has reached wallets), the website itself, a
 FeeSplitter route, launching the token (Montra's site does that), and any indirect or edge-hiding
 transfer.

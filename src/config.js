@@ -40,11 +40,21 @@ for (const [k, v] of [['REWARD_PCT', rewardPct], ['BURN_PCT', burnPct], ['GAS_PC
 if (rewardPct + burnPct + gasPct > 100) {
   throw new Error(`REWARD_PCT + BURN_PCT + GAS_PCT must not exceed 100, got ${rewardPct + burnPct + gasPct}`);
 }
+// Where the index of holders' payouts begins (a block number); blank begins it at the head.
+const payoutsFromBlock = num('PAYOUTS_FROM_BLOCK', env.PAYOUTS_FROM_BLOCK, null);
+if (payoutsFromBlock !== null && !(Number.isInteger(payoutsFromBlock) && payoutsFromBlock >= 0)) {
+  throw new Error(`PAYOUTS_FROM_BLOCK must be a block number, got ${env.PAYOUTS_FROM_BLOCK}`);
+}
+const payoutsSyncMs = num('PAYOUTS_SYNC_MS', env.PAYOUTS_SYNC_MS, 60_000);
+if (!(payoutsSyncMs >= 5_000)) throw new Error(`PAYOUTS_SYNC_MS must be at least 5000, got ${payoutsSyncMs}`);
 const slippagePct = num('SLIPPAGE_PCT', env.SLIPPAGE_PCT, 5);
 if (!(slippagePct >= 0 && slippagePct < 100)) throw new Error(`SLIPPAGE_PCT must be in [0, 100), got ${slippagePct}`);
 
+// The trigger: every CLAIM_EVERY_TOKENS (1,500) MONTRA by default, the cycle size the site states.
+// A mode that is set and cannot be read refuses, rather than gating on something else.
 const MODES = ['accumulation', 'token', 'interval'];
-const mode = str(env.TRIGGER_MODE, '').toLowerCase();
+const mode = str(env.TRIGGER_MODE, 'token').toLowerCase();
+if (!MODES.includes(mode)) throw new Error(`TRIGGER_MODE must be accumulation, token or interval, got "${env.TRIGGER_MODE}"`);
 const explorer = str(env.EXPLORER_TX_BASE, null);
 const rpcUrl = url(env.RPC_URL, 'https://rpc.montramarkets.xyz');
 
@@ -76,11 +86,11 @@ const config = {
   gasCeilingHype: num('GAS_CEILING_HYPE', env.GAS_CEILING_HYPE, 0),
   gasReserveHype: num('GAS_RESERVE_HYPE', env.GAS_RESERVE_HYPE, 0.01),
   devPayoutAddress: address('DEV_PAYOUT_ADDRESS', env.DEV_PAYOUT_ADDRESS, null),
-  triggerMode: MODES.includes(mode) ? mode : 'accumulation',
+  triggerMode: mode,
   pollSchedule: str(env.POLL_SCHEDULE, '* * * * *'),
   triggerSchedule: str(env.TRIGGER_SCHEDULE, '0 * * * *'),
   claimEveryUsd: num('CLAIM_EVERY_USD', env.CLAIM_EVERY_USD, 25),
-  claimEveryTokens: num('CLAIM_EVERY_TOKENS', env.CLAIM_EVERY_TOKENS, 1000),
+  claimEveryTokens: num('CLAIM_EVERY_TOKENS', env.CLAIM_EVERY_TOKENS, 1500),
   marketTtlMs: num('MARKET_TTL_MS', env.MARKET_TTL_MS, 30000),
   rewardsTtlMs: num('REWARDS_TTL_MS', env.REWARDS_TTL_MS, 60000),
   feedTtlMs: num('FEED_TTL_MS', env.FEED_TTL_MS, 30000),
@@ -95,6 +105,8 @@ const config = {
   mongoUri: str(env.MONGODB_URI, 'mongodb://127.0.0.1:27017'),
   mongoDb: str(env.MONGODB_DB, 'moontra'),
   apiKey: str(env.API_KEY, null),
+  payoutsFromBlock,
+  payoutsSyncMs,
 };
 
 // The key is resolved on first use, so the public API (which never asks) never reads it.
