@@ -66,8 +66,8 @@ What to do about it:
 ## When it pays
 
 - **Poll** (`POLL_SCHEDULE`, default every minute) reads what `LaunchLens.creatorClaimable` says a
-  claim would pay, prices it with MONTRA's and HYPE's USD from Montra's API, and writes the fee
-  gauge.
+  claim would pay, prices it with MONTRA's USD from Montra's API (and HYPE's, in hype mode), and
+  writes the fee gauge.
 - **Trigger** (`TRIGGER_SCHEDULE`, default `* * * * *`, every minute) is the only time a cycle may
   start, and only if the claimable amount clears the threshold. The two defaults are the same
   string, so they run as one task: every minute's reading may fire a cycle. Set `TRIGGER_SCHEDULE`
@@ -78,21 +78,21 @@ What to do about it:
 
 | Mode | Fires when |
 | --- | --- |
-| `hype` (default) | the claimable MONTRA is worth at least `CLAIM_EVERY_HYPE` (1) HYPE, at MONTRA's and HYPE's USD from one answer of Montra's `GET /api/config`; it holds while either price is unavailable. This is the cycle size the site states (its `CYCLE_THRESHOLD` of 1 $HYPE) |
+| `accumulation` (default) | the claimable MONTRA is worth at least `CLAIM_EVERY_USD` ($20) at MONTRA's USD from Montra's `GET /api/config`; it holds while the price is unavailable. This is the cycle size the site states (its `CYCLE_THRESHOLD` of 20 USD) |
+| `hype` | the claimable MONTRA is worth at least `CLAIM_EVERY_HYPE` (1) HYPE, at MONTRA's and HYPE's USD from one answer of Montra's API; it holds while either price is unavailable |
 | `token` | at least `CLAIM_EVERY_TOKENS` (1,500) MONTRA is claimable; needs no price |
-| `accumulation` | the claimable MONTRA is worth at least `CLAIM_EVERY_USD`; it holds if MONTRA's price is unavailable |
 | `interval` | anything above zero has accrued |
 
-Anything else in `TRIGGER_MODE` refuses to start. Changing `CLAIM_EVERY_HYPE` means changing the
-site's `CYCLE_THRESHOLD` to match, or its copy no longer says when a cycle fires. 1 HYPE is a
-price, not an amount: it was about 3,500 MONTRA on 29 Nov 2026 (MONTRA $0.0178, HYPE $62.15), and
-it moves with both prices. The operator API's `GET /status` shows what the last tick used, under
-`scheduler`: `lastClaimable`, `lastPriceUsd`, `lastHypeUsd` and `lastTrigger.reason`.
+Anything else in `TRIGGER_MODE` refuses to start. Changing `CLAIM_EVERY_USD` means changing the
+site's `CYCLE_THRESHOLD` to match, or its copy no longer says when a cycle fires. $20 is a value,
+not an amount: it was about 1,050 MONTRA on 29 Nov 2026 (MONTRA $0.019), and it moves with
+MONTRA's price. The operator API's `GET /status` shows what the last tick used, under
+`scheduler`: `lastClaimable`, `lastPriceUsd`, `lastClaimableUsd` and `lastTrigger.reason`.
 
 **The stream.** Montra streams a distribution over 3,600 seconds. If new money arrives while an
 earlier distribution is still streaming and is under 1% of what remains, Montra parks it for a
 later distribution instead of adding it. The transfer still happened; the ledger row says
-`parked`. A cycle starts at most once a minute, so with cycles of about 1 HYPE each, at most about
+`parked`. A cycle starts at most once a minute, so with cycles of about $20 each, at most about
 60 cycles' worth is still streaming and a new cycle stays above 1% of it. Only right after a much
 larger cycle (after a long pause, say) can a small one be parked, and parked money goes out with a
 later distribution.
@@ -100,10 +100,10 @@ later distribution.
 **Send budget.** A cycle is about five sends and about 1M gas. Montra counts the claim and the two
 swaps as other kinds of send; only the MONTRA transfers (the holders' and, with
 `DEV_PAYOUT_ADDRESS` set, the dev cut's) and `distribute()` count against the limit of 600
-non-trade sends a day per account: at most 3 a cycle, so 200 cycles a day. Every cycle needs 1
-HYPE of fees, so that limit is only reached past about 200 HYPE of creator fees in a day; the bot
-has no daily cap of its own, so above that, set `TRIGGER_SCHEDULE` rarer or raise
-`CLAIM_EVERY_HYPE`. An account may send 10 a minute
+non-trade sends a day per account: at most 3 a cycle, so 200 cycles a day. Every cycle needs $20
+of fees, so that limit is only reached past about $4,000 of creator fees in a day; the bot has no
+daily cap of its own, so above that, set `TRIGGER_SCHEDULE` rarer or raise `CLAIM_EVERY_USD`. An
+account may send 10 a minute
 and 1,500 a day, with 4 in flight (see "Sending transactions" in Montra's docs); the bot paces itself
 under those (`SEND_PER_MIN`, `SEND_GAP_MS` and the rest).
 
@@ -142,11 +142,11 @@ gives no USD liquidity), `totalDistributed` (MONTRA paid to holders) and `totalD
 Transaction links use `EXPLORER_TX_BASE`; blank means `txUrl: null`.
 
 `/fees` is the gauge the bot writes on every poll: `collected` is what a claim would pay now and
-`threshold` what fires a cycle, both in the unit `symbol` names. In hype mode that is HYPE:
-the claimable MONTRA at the last tick's prices, against `CLAIM_EVERY_HYPE`, so the site's bar fills
-to 1 HYPE; `totalCollected` prices what was claimed at today's rate. In the other modes it is
-MONTRA (`CLAIM_EVERY_TOKENS` in token mode, `CLAIM_EVERY_USD` at MONTRA's price in accumulation
-mode). `cycles` counts live cycles that paid
+`threshold` what fires a cycle, both in the unit `symbol` names. In accumulation mode that is
+USD: the claimable MONTRA at the last tick's price, against `CLAIM_EVERY_USD`, so the site's bar
+fills to $20. In hype mode it is HYPE, against `CLAIM_EVERY_HYPE`. In both, `totalCollected`
+prices what was claimed at today's rate. In token and interval modes it is MONTRA
+(`CLAIM_EVERY_TOKENS` in token mode, `CLAIM_EVERY_USD` at MONTRA's price in interval mode). `cycles` counts live cycles that paid
 holders, and `totalCollected` is what has been claimed plus what waits to be. Before the bot's
 first reading it answers `503`.
 
@@ -317,10 +317,10 @@ must be a number (`SLIPPAGE_PCT=0.5%` refuses). The ones that matter:
 | `DRY_RUN` | `true` | simulate every send; nothing is broadcast |
 | `REWARD_PCT` / `BURN_PCT` / `GAS_PCT` | 50 / 40 / 0 | the split; the remainder (10%) is the dev cut |
 | `DEV_PAYOUT_ADDRESS` | blank | where the dev cut goes; blank keeps it in the wallet |
-| `TRIGGER_MODE` | `hype` | `hype`, `token`, `accumulation` or `interval` |
+| `TRIGGER_MODE` | `accumulation` | `accumulation`, `hype`, `token` or `interval` |
 | `TRIGGER_SCHEDULE` / `POLL_SCHEDULE` | `* * * * *` / `* * * * *` | when a cycle may start / how often the chain is read |
-| `CLAIM_EVERY_HYPE` | 1 | the threshold in hype mode, in HYPE; must be above 0 |
-| `CLAIM_EVERY_USD` / `CLAIM_EVERY_TOKENS` | 25 / 1500 | the thresholds (accumulation / token) |
+| `CLAIM_EVERY_USD` | 20 | the threshold in accumulation mode, in USD; must be above 0 |
+| `CLAIM_EVERY_HYPE` / `CLAIM_EVERY_TOKENS` | 1 / 1500 | the thresholds (hype / token) |
 | `PAYOUTS_FROM_BLOCK` / `PAYOUTS_SYNC_MS` | blank / 60000 | where the payout index begins (blank: the head) / how often it reads |
 | `SLIPPAGE_PCT` | 5 | maximum slippage on both swaps |
 | `GAS_RESERVE_HYPE` | 0.01 | a cycle refuses below this much HYPE in the wallet |

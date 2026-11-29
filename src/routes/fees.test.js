@@ -6,21 +6,52 @@ const { buildFees } = require('./fees');
 const cfg = { tokenAddress: '0x7a11', triggerMode: 'accumulation', claimEveryUsd: 25, claimEveryTokens: 1000, quoteSymbol: 'MONTRA' };
 const near = (a, b) => Math.abs(a - b) < 1e-9;
 
-test('collected and threshold are both in MONTRA, the token the fees accrue in', () => {
+// accumulation mode (the default): the meter is in USD, the gate's own unit, so the site's bar
+// fills to CLAIM_EVERY_USD
+
+test('accumulation mode serves collected, threshold and the total in USD', () => {
+  // 800 MONTRA x $0.015625 = $12.50, against $25
   const f = buildFees({ gauge: { collectedQuote: 800, thresholdQuote: 1600, priceUsd: 0.015625, lastDistributionAt: '2026-11-29T00:00:00.000Z', status: 'collecting', asOf: 'x' }, cycles: 3, claimed: 4800, cfg });
+  assert.equal(f.collected, 12.5);
+  assert.equal(f.threshold, 25);
+  assert.equal(f.cycles, 3);
+  assert.equal(f.totalCollected, 87.5); // (4800 claimed + 800 waiting) MONTRA at today's price
+  assert.equal(f.lastCycleAt, '2026-11-29T00:00:00.000Z');
+  assert.equal(f.symbol, 'USD');
+  assert.equal(f.collectedUsd, 12.5);
+  assert.equal(f.thresholdUsd, 25);
+  assert.equal(f.triggerMode, 'accumulation');
+});
+
+test('accumulation mode prices with the bot\'s own reading first, then the fetched price', () => {
+  assert.equal(buildFees({ gauge: { collectedQuote: 100 }, priceUsd: 0.02, cfg }).collected, 2);
+  assert.equal(buildFees({ gauge: { collectedQuote: 100, priceUsd: 0.05 }, priceUsd: 0.02, cfg }).collected, 5);
+});
+
+test('accumulation mode with no price: unknown, unless nothing is waiting; the threshold is always known', () => {
+  const blind = buildFees({ gauge: { collectedQuote: 128 }, cfg });
+  assert.equal(blind.collected, null);
+  assert.equal(blind.threshold, 25);
+  const empty = buildFees({ gauge: { collectedQuote: 0 }, cfg });
+  assert.equal(empty.collected, 0);
+  assert.equal(empty.totalCollected, 0);
+  assert.equal(buildFees({ gauge: { collectedQuote: 0 }, claimed: 256, cfg }).totalCollected, null, 'no price for what was claimed');
+});
+
+// interval mode: MONTRA, the token the fees accrue in
+
+const intervalCfg = { ...cfg, triggerMode: 'interval' };
+
+test('interval mode serves MONTRA, with the threshold from CLAIM_EVERY_USD at the price', () => {
+  const f = buildFees({ gauge: { collectedQuote: 800, thresholdQuote: 1600, priceUsd: 0.015625 }, claimed: 4800, cfg: intervalCfg });
   assert.equal(f.collected, 800);
   assert.equal(f.threshold, 1600);
-  assert.equal(f.cycles, 3);
-  assert.equal(f.totalCollected, 5600); // claimed so far plus what waits to be claimed
-  assert.equal(f.lastCycleAt, '2026-11-29T00:00:00.000Z');
+  assert.equal(f.totalCollected, 5600);
   assert.equal(f.symbol, 'MONTRA');
   assert.ok(near(f.collectedUsd, 12.5));
   assert.ok(near(f.thresholdUsd, 25));
-});
-
-test('with no stored threshold, accumulation mode works it out from CLAIM_EVERY_USD at the price', () => {
-  assert.equal(buildFees({ gauge: { collectedQuote: 1 }, priceUsd: 0.02, cfg }).threshold, 1250);
-  assert.equal(buildFees({ gauge: { collectedQuote: 1, priceUsd: 0.05 }, priceUsd: 0.02, cfg }).threshold, 500); // the bot's own reading first
+  assert.equal(buildFees({ gauge: { collectedQuote: 1 }, priceUsd: 0.02, cfg: intervalCfg }).threshold, 1250);
+  assert.equal(buildFees({ gauge: { collectedQuote: 1, priceUsd: 0.05 }, priceUsd: 0.02, cfg: intervalCfg }).threshold, 500); // the bot's own reading first
 });
 
 test('token mode\'s threshold is CLAIM_EVERY_TOKENS and needs no price', () => {
@@ -62,8 +93,8 @@ test('hype mode with no price: unknown, unless nothing is waiting', () => {
   assert.equal(buildFees({ gauge: {}, cfg: { ...hypeCfg, tokenAddress: null } }).collected, 0);
 });
 
-test('with no price and no stored threshold, the threshold is unknown rather than guessed', () => {
-  assert.equal(buildFees({ gauge: { collectedQuote: 10 }, cfg }).threshold, null);
+test('with no price and no stored threshold, interval mode\'s threshold is unknown rather than guessed', () => {
+  assert.equal(buildFees({ gauge: { collectedQuote: 10 }, cfg: intervalCfg }).threshold, null);
 });
 
 test('no reading from the bot is null; before launch nothing can be collected, so 0', () => {

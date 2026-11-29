@@ -138,10 +138,10 @@ GAS_PCT=0            # no gas leg: fund this wallet's HYPE by hand
 # The dev cut is the remainder, 10%. Blank keeps it in this hot wallet; a cold address is safer.
 DEV_PAYOUT_ADDRESS=
 
-# A cycle fires once the claimable MONTRA is worth 1 HYPE at Montra's prices: the cycle size the
-# site states (its CYCLE_THRESHOLD of 1 $HYPE).
-TRIGGER_MODE=hype
-CLAIM_EVERY_HYPE=1
+# A cycle fires once the claimable MONTRA is worth $20 at MONTRA's price from Montra's API: the
+# cycle size the site states (its CYCLE_THRESHOLD of 20 USD).
+TRIGGER_MODE=accumulation
+CLAIM_EVERY_USD=20
 # How often the chain is read and the site's fee gauge written.
 POLL_SCHEDULE=* * * * *
 # When a distribution may happen: the same string, so every minute's reading may fire one.

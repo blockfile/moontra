@@ -62,7 +62,7 @@ test('GET /distributions pages a token\'s payouts newest first, with a total and
   assert.deepEqual(nothing.body, { items: [], total: 0, page: 1, limit: 8 });
 });
 
-test('GET /fees serves the gauge in MONTRA, with the threshold and the paid cycles', async () => {
+test('GET /fees serves the gauge in USD, with the $ threshold and the paid cycles', async () => {
   await repo.setDistributionState({ collectedQuote: 793.5, collectedUsd: 12.5, priceUsd: 0.0157, thresholdUsd: 25, thresholdQuote: 1592.36, triggerMode: 'accumulation', status: 'collecting' });
   const id = await repo.createCycle({ dryRun: false });
   await repo.addStep({ cycleId: id, name: 'claim', status: 'ok', signature: hash(77), detail: { quoteClaimed: 1600 } });
@@ -70,11 +70,12 @@ test('GET /fees serves the gauge in MONTRA, with the threshold and the paid cycl
 
   const { status, body } = await get('/fees');
   assert.equal(status, 200);
-  assert.equal(body.collected, 793.5);
-  assert.equal(body.threshold, 1592.36);
+  const near = (a, b) => Math.abs(a - b) < 1e-9;
+  assert.ok(near(body.collected, 793.5 * 0.0157), String(body.collected)); // $12.46 of MONTRA
+  assert.equal(body.threshold, 25);
   assert.equal(body.cycles, 1);
-  assert.equal(body.totalCollected, 2393.5);
-  assert.equal(body.symbol, 'MONTRA');
+  assert.ok(near(body.totalCollected, (1600 + 793.5) * 0.0157), String(body.totalCollected));
+  assert.equal(body.symbol, 'USD');
   assert.equal((await get('/api/fees')).status, 200);
 });
 

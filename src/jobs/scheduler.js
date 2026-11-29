@@ -4,10 +4,10 @@
 // may only start on TRIGGER_SCHEDULE. By default the two are the same string
 // (every minute), so every reading may fire.
 //
-// The gate is in HYPE by default (TRIGGER_MODE=hype): a cycle fires once the
-// claimable MONTRA is worth CLAIM_EVERY_HYPE (1) HYPE at Montra's prices, the
-// cycle size the site states. TRIGGER_MODE=token gates on an amount of MONTRA
-// (CLAIM_EVERY_TOKENS), and accumulation on dollars (CLAIM_EVERY_USD).
+// The gate is in dollars by default (TRIGGER_MODE=accumulation): a cycle fires
+// once the claimable MONTRA is worth CLAIM_EVERY_USD ($20) at MONTRA's price
+// from Montra's API, the cycle size the site states. TRIGGER_MODE=hype gates on
+// HYPE (CLAIM_EVERY_HYPE), and token on an amount of MONTRA (CLAIM_EVERY_TOKENS).
 
 const cron = require('node-cron');
 const { formatUnits } = require('ethers');
@@ -29,10 +29,10 @@ const positive = (v) => typeof v === 'number' && Number.isFinite(v) && v > 0;
  * trigger interval every time the price source is unavailable, and 1 token is 1 token
  * whether or not anything can say what it is worth.
  *
- * HYPE mode (the default: the site says a cycle fires every 1 HYPE) prices the
- * claimable MONTRA in HYPE, with both prices from one answer of Montra's API. It
- * needs both, so it holds while either is missing, as accumulation mode does;
- * checked every minute, a hold costs a minute.
+ * ACCUMULATION mode (the default: the site says a cycle fires every $20) prices
+ * the claimable MONTRA in dollars, and holds while the price is missing; checked
+ * every minute, a hold costs a minute. HYPE mode prices it in HYPE, with both
+ * prices from one answer of Montra's API, and holds while either is missing.
  *
  * @param {{claimableQuote:number, priceUsd:number|null, hypeUsd?:number|null, triggerMode:string,
  *           claimEveryUsd:number, claimEveryTokens:number, claimEveryHype?:number, symbol:string}} args

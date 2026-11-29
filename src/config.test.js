@@ -23,7 +23,7 @@ test('defaults are the approved design: 50/40/0 with a 10% dev cut, dry run, MON
   assert.equal(c.chainId, 99901);
   assert.equal(c.rpcUrl, 'https://rpc.montramarkets.xyz');
   assert.equal(c.sendRpcUrl, c.rpcUrl);
-  assert.equal(c.triggerMode, 'hype');
+  assert.equal(c.triggerMode, 'accumulation');
   assert.equal(c.triggerSchedule, '* * * * *');
   assert.equal(c.pollSchedule, '* * * * *');
   assert.equal(c.tokenAddress, null);
@@ -53,19 +53,22 @@ test('slippage must be below 100', () => {
   assert.throws(() => load({ SLIPPAGE_PCT: '100' }), /SLIPPAGE_PCT/);
 });
 
-test('the trigger defaults to every 1 HYPE, checked every minute; a mode that cannot be read refuses to start', () => {
+test('the trigger defaults to every $20 of MONTRA, checked every minute; a mode that cannot be read refuses to start', () => {
   const c = load();
-  assert.equal(c.triggerMode, 'hype');
-  assert.equal(c.claimEveryHype, 1);
+  assert.equal(c.triggerMode, 'accumulation');
+  assert.equal(c.claimEveryUsd, 20);
   assert.equal(c.triggerSchedule, c.pollSchedule, 'one task: every poll may fire');
+  assert.equal(c.claimEveryHype, 1);
   assert.equal(c.claimEveryTokens, 1500);
   assert.equal(load({ TRIGGER_MODE: 'Token' }).triggerMode, 'token');
-  assert.equal(load({ TRIGGER_MODE: 'Accumulation' }).triggerMode, 'accumulation');
+  assert.equal(load({ TRIGGER_MODE: 'HYPE' }).triggerMode, 'hype');
   assert.equal(load({ TRIGGER_MODE: ' interval ' }).triggerMode, 'interval');
+  assert.equal(load({ CLAIM_EVERY_USD: '12.5' }).claimEveryUsd, 12.5);
   assert.equal(load({ CLAIM_EVERY_HYPE: '0.5' }).claimEveryHype, 0.5);
-  // A typo must not swap the 1 HYPE gate the site states for another one.
-  for (const bad of ['weekly', 'tokens', 'hyper']) assert.throws(() => load({ TRIGGER_MODE: bad }), /TRIGGER_MODE/, bad);
+  // A typo must not swap the $20 gate the site states for another one.
+  for (const bad of ['weekly', 'tokens', 'hyper', 'usd']) assert.throws(() => load({ TRIGGER_MODE: bad }), /TRIGGER_MODE/, bad);
   // 0 would fire on any dust every minute.
+  for (const bad of ['0', '-1', 'one']) assert.throws(() => load({ CLAIM_EVERY_USD: bad }), /CLAIM_EVERY_USD/, bad);
   for (const bad of ['0', '-1', 'one']) assert.throws(() => load({ CLAIM_EVERY_HYPE: bad }), /CLAIM_EVERY_HYPE/, bad);
 });
 

@@ -9,11 +9,13 @@
 // `collected` is what a claim would pay now: the bot reads LaunchLens.creatorClaimable on every
 // poll and stores it (services/feegauge.js), so this route makes no chain call. `symbol` is the
 // unit of `collected`, `threshold` and `totalCollected`: the unit of the gate that fires.
-//   - hype mode (the default): HYPE. The claimable MONTRA at MONTRA's and HYPE's prices from the
-//     bot's last reading, against CLAIM_EVERY_HYPE, so the site's bar fills to 1 HYPE.
-//     `totalCollected` prices what was claimed at today's rate.
-//   - otherwise: MONTRA, the token the fees accrue in. The threshold is CLAIM_EVERY_TOKENS in
-//     token mode, CLAIM_EVERY_USD at MONTRA's price otherwise.
+//   - accumulation mode (the default): USD. The claimable MONTRA at MONTRA's price from the bot's
+//     last reading, against CLAIM_EVERY_USD, so the site's bar fills to $20.
+//   - hype mode: HYPE. The claimable MONTRA at MONTRA's and HYPE's prices, against
+//     CLAIM_EVERY_HYPE.
+//   - token and interval modes: MONTRA, the token the fees accrue in. The threshold is
+//     CLAIM_EVERY_TOKENS in token mode, CLAIM_EVERY_USD at MONTRA's price in interval mode.
+// In USD and HYPE, `totalCollected` prices what was claimed at today's rate.
 // `cycles` counts live cycles that paid holders and moves only when one does, so the site can
 // flash its bar on a payout. `totalCollected` is what has been claimed plus what waits to be.
 
@@ -27,22 +29,24 @@ const { cached } = require('../services/cache');
 const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 const positive = (v) => (num(v) !== null && v > 0 ? v : null);
 
-/** Pure: hype mode's body, in HYPE. No rate (a price missing) is unknown, unless nothing waits. */
-function buildHypeFees({ gauge, cycles, claimed, montra, price, hypeUsd, cfg }) {
-  const hype = positive(gauge.hypeUsd) ?? positive(hypeUsd);
-  const rate = price && hype ? price / hype : null; // HYPE per MONTRA
-  const inHype = (q) => (q === 0 ? 0 : rate ? q * rate : null);
-  const collected = montra === null ? null : inHype(montra);
-  const threshold = positive(cfg.claimEveryHype);
+/**
+ * Pure: the body in a priced unit (USD in accumulation mode, HYPE in hype mode), the gate's own.
+ * `unitUsd` is what one unit is worth in USD. No rate (a price missing) is unknown, unless
+ * nothing waits.
+ */
+function buildPricedFees({ gauge, cycles, claimed, montra, price, unit, unitUsd, threshold, cfg }) {
+  const rate = price && unitUsd ? price / unitUsd : null; // units per MONTRA
+  const inUnit = (q) => (q === 0 ? 0 : rate ? q * rate : null);
+  const collected = montra === null ? null : inUnit(montra);
   return {
     collected,
     threshold,
     cycles,
-    totalCollected: collected === null ? null : inHype(claimed + montra),
+    totalCollected: collected === null ? null : inUnit(claimed + montra),
     lastCycleAt: gauge.lastDistributionAt ?? null,
-    symbol: 'HYPE',
+    symbol: unit,
     collectedUsd: montra !== null && price ? montra * price : null,
-    thresholdUsd: threshold !== null && hype ? threshold * hype : null,
+    thresholdUsd: threshold !== null && unitUsd ? threshold * unitUsd : null,
     triggerMode: cfg.triggerMode,
     status: gauge.status ?? 'collecting',
     asOf: gauge.asOf ?? null,
@@ -54,7 +58,11 @@ function buildFees({ gauge = {}, cycles = 0, claimed = 0, priceUsd = null, hypeU
   // Before launch nothing can be collected; after it, no reading from the bot is unknown (null).
   const collected = cfg.tokenAddress ? num(gauge.collectedQuote) : 0;
   const price = positive(gauge.priceUsd) ?? positive(priceUsd);
-  if (cfg.triggerMode === 'hype') return buildHypeFees({ gauge, cycles, claimed, montra: collected, price, hypeUsd, cfg });
+  const priced = { gauge, cycles, claimed, montra: collected, price, cfg };
+  if (cfg.triggerMode === 'accumulation') return buildPricedFees({ ...priced, unit: 'USD', unitUsd: 1, threshold: positive(cfg.claimEveryUsd) });
+  if (cfg.triggerMode === 'hype') {
+    return buildPricedFees({ ...priced, unit: 'HYPE', unitUsd: positive(gauge.hypeUsd) ?? positive(hypeUsd), threshold: positive(cfg.claimEveryHype) });
+  }
   const threshold = positive(gauge.thresholdQuote)
     ?? (cfg.triggerMode === 'token' ? positive(cfg.claimEveryTokens) : (price ? cfg.claimEveryUsd / price : null));
   return {
@@ -77,7 +85,7 @@ async function fetchFees() {
   // The prices are read here only when the bot's own reading has none to offer.
   const missing = config.triggerMode === 'hype'
     ? !positive(gauge.priceUsd) || !positive(gauge.hypeUsd)
-    : !positive(gauge.thresholdQuote) || !positive(gauge.priceUsd);
+    : !positive(gauge.priceUsd);
   let prices = {};
   if (missing) {
     try { prices = await getQuotePrice(); } catch { prices = {}; }
